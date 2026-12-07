@@ -943,6 +943,7 @@ __global__ void __launch_bounds__(V4_THREADS)
 #endif
 }
 
+template<std::size_t GroupM = V5_GROUP_M, std::size_t GroupN = V5_GROUP_N>
 __global__ void __launch_bounds__(V4_THREADS)
     bf16_gemm_kernel_v5(const __grid_constant__ CUtensorMap a_map,
                         const __grid_constant__ CUtensorMap b_map,
@@ -951,13 +952,13 @@ __global__ void __launch_bounds__(V4_THREADS)
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900
     const auto tiles_m = M / V4_BLOCK_M;
     const auto tiles_n = N / V4_BLOCK_N;
-    const auto groups_n = (tiles_n + V5_GROUP_N - 1) / V5_GROUP_N;
+    const auto groups_n = (tiles_n + GroupN - 1) / GroupN;
     const auto group_m = blockIdx.y / groups_n;
     const auto group_n = blockIdx.y % groups_n;
 
     // Consecutive blocks within a group visit M tiles first and share the same B tile.
-    const auto bm = group_m * V5_GROUP_M + blockIdx.x % V5_GROUP_M;
-    const auto bn = group_n * V5_GROUP_N + blockIdx.x / V5_GROUP_M;
+    const auto bm = group_m * GroupM + blockIdx.x % GroupM;
+    const auto bn = group_n * GroupN + blockIdx.x / GroupM;
     if (bm >= tiles_m || bn >= tiles_n) {
         return;
     }
@@ -1078,7 +1079,8 @@ enum class OutputGrid { Ungrouped, Grouped2D, Grouped3D };
 
 template<int BM, int BN, int BK, int Threads, auto Kernel,
          std::size_t DynamicSharedBytes = 0, auto MakeTensorMap = make_tensor_map,
-         OutputGrid GridLayout = OutputGrid::Ungrouped>
+         OutputGrid GridLayout = OutputGrid::Ungrouped,
+         std::size_t GroupM = V5_GROUP_M, std::size_t GroupN = V5_GROUP_N>
 void launch_bf16_gemm_tma(const at::Tensor& a, const at::Tensor& b, at::Tensor& c,
                          const char* name) {
     check_gemm_tensors(a, b, c);
@@ -1105,9 +1107,9 @@ void launch_bf16_gemm_tma(const at::Tensor& a, const at::Tensor& b, at::Tensor& 
     auto grid_y = N / BN;
     std::size_t grid_z = 1;
     if constexpr (GridLayout != OutputGrid::Ungrouped) {
-        const auto groups_m = (grid_x + V5_GROUP_M - 1) / V5_GROUP_M;
-        const auto groups_n = (grid_y + V5_GROUP_N - 1) / V5_GROUP_N;
-        grid_x = V5_GROUP_M * V5_GROUP_N;
+        const auto groups_m = (grid_x + GroupM - 1) / GroupM;
+        const auto groups_n = (grid_y + GroupN - 1) / GroupN;
+        grid_x = GroupM * GroupN;
         if constexpr (GridLayout == OutputGrid::Grouped3D) {
             grid_y = groups_n;
             grid_z = groups_m;
@@ -1177,7 +1179,7 @@ void bf16_gemm_v4(const at::Tensor& a, const at::Tensor& b, at::Tensor& c) {
 
 void bf16_gemm_v5(const at::Tensor& a, const at::Tensor& b, at::Tensor& c) {
     launch_bf16_gemm_tma<V4_BLOCK_M, V4_BLOCK_N, V4_BLOCK_K, V4_THREADS,
-                         bf16_gemm_kernel_v5, V4_DYNAMIC_SHARED_BYTES, make_tensor_map_swizzle_128B,
+                         bf16_gemm_kernel_v5<>, V4_DYNAMIC_SHARED_BYTES, make_tensor_map_swizzle_128B,
                          OutputGrid::Grouped2D>(a, b, c, "bf16_gemm_v5");
 }
 
@@ -1185,6 +1187,15 @@ void bf16_gemm_v6(const at::Tensor& a, const at::Tensor& b, at::Tensor& c) {
     launch_bf16_gemm_tma<V4_BLOCK_M, V4_BLOCK_N, V4_BLOCK_K, V4_THREADS,
                          bf16_gemm_kernel_v6, V4_DYNAMIC_SHARED_BYTES, make_tensor_map_swizzle_128B,
                          OutputGrid::Grouped3D>(a, b, c, "bf16_gemm_v6");
+}
+
+template<std::size_t GroupM, std::size_t GroupN>
+void bf16_gemm_v7(const at::Tensor& a, const at::Tensor& b, at::Tensor& c) {
+    static const auto name = "bf16_gemm_v7_" + std::to_string(GroupM) + "x" + std::to_string(GroupN);
+    launch_bf16_gemm_tma<V4_BLOCK_M, V4_BLOCK_N, V4_BLOCK_K, V4_THREADS,
+                         bf16_gemm_kernel_v5<GroupM, GroupN>, V4_DYNAMIC_SHARED_BYTES,
+                         make_tensor_map_swizzle_128B, OutputGrid::Grouped2D, GroupM, GroupN>(
+        a, b, c, name.c_str());
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
@@ -1211,5 +1222,14 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           pybind11::arg("a"), pybind11::arg("b"), pybind11::arg("c"));
     m.def("bf16_gemm_v6", &bf16_gemm_v6,
           "Write the BF16 TMA GEMM result into c using 4x8 tile groups in a 3D grid (forward only).",
+          pybind11::arg("a"), pybind11::arg("b"), pybind11::arg("c"));
+    m.def("bf16_gemm_v7_4x4", &bf16_gemm_v7<4, 4>,
+          "Write the BF16 TMA GEMM result into c using 4x4 groups of output tiles (forward only).",
+          pybind11::arg("a"), pybind11::arg("b"), pybind11::arg("c"));
+    m.def("bf16_gemm_v7_8x4", &bf16_gemm_v7<8, 4>,
+          "Write the BF16 TMA GEMM result into c using 8x4 groups of output tiles (forward only).",
+          pybind11::arg("a"), pybind11::arg("b"), pybind11::arg("c"));
+    m.def("bf16_gemm_v7_4x16", &bf16_gemm_v7<4, 16>,
+          "Write the BF16 TMA GEMM result into c using 4x16 groups of output tiles (forward only).",
           pybind11::arg("a"), pybind11::arg("b"), pybind11::arg("c"));
 }

@@ -77,11 +77,34 @@ def bf16_gemm_v6(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor) -> None:
     _load_extension().bf16_gemm_v6(a, b, c)
 
 
+def bf16_gemm_v7_4x4(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor) -> None:
+    """Write a @ b into c using 4×4 groups of output tiles."""
+    _load_extension().bf16_gemm_v7_4x4(a, b, c)
+
+
+def bf16_gemm_v7_8x4(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor) -> None:
+    """Write a @ b into c using 8×4 groups of output tiles."""
+    _load_extension().bf16_gemm_v7_8x4(a, b, c)
+
+
+def bf16_gemm_v7_4x16(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor) -> None:
+    """Write a @ b into c using 4×16 groups of output tiles."""
+    _load_extension().bf16_gemm_v7_4x16(a, b, c)
+
+
 bf16_gemm = bf16_gemm_cublas
 
 
 Launch = Callable[[torch.Tensor, torch.Tensor, torch.Tensor], None]
 
+_swizzled_launchers = (
+    bf16_gemm_v4,
+    bf16_gemm_v5,
+    bf16_gemm_v6,
+    bf16_gemm_v7_4x4,
+    bf16_gemm_v7_8x4,
+    bf16_gemm_v7_4x16,
+)
 
 def _torch_matmul(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor) -> None:
     torch.matmul(a, b, out=c)
@@ -94,9 +117,7 @@ _launchers: dict[str, Launch] = {
     "bf16_gemm_v1": bf16_gemm_v1,
     "bf16_gemm_v2": bf16_gemm_v2,
     "bf16_gemm_v3": bf16_gemm_v3,
-    "bf16_gemm_v4": bf16_gemm_v4,
-    "bf16_gemm_v5": bf16_gemm_v5,
-    "bf16_gemm_v6": bf16_gemm_v6,
+    **{launch.__name__: launch for launch in _swizzled_launchers},
 }
 
 
@@ -150,7 +171,7 @@ def benchmark(
                 tile_k = 16
             elif launch is bf16_gemm_v2 or launch is bf16_gemm_v3:
                 tile_k = 64
-            elif launch is bf16_gemm_v4 or launch is bf16_gemm_v5 or launch is bf16_gemm_v6:
+            elif any(launch is kernel for kernel in _swizzled_launchers):
                 tile_n, tile_k = 64, 64
             else:
                 tile_k = None
