@@ -967,6 +967,24 @@ __global__ void __launch_bounds__(V4_THREADS)
 #endif
 }
 
+__global__ void __launch_bounds__(V4_THREADS)
+    bf16_gemm_kernel_v6(const __grid_constant__ CUtensorMap a_map,
+                        const __grid_constant__ CUtensorMap b_map,
+                        at::BFloat16* C, std::size_t M, std::size_t N, std::size_t K)
+{
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900
+    // Keep V5's tile order with the N and M group indices in separate grid dimensions.
+    const auto bm = blockIdx.z * V5_GROUP_M + blockIdx.x % V5_GROUP_M;
+    const auto bn = blockIdx.y * V5_GROUP_N + blockIdx.x / V5_GROUP_M;
+    if (bm >= M / V4_BLOCK_M || bn >= N / V4_BLOCK_N) {
+        return;
+    }
+
+    compute_bf16_gemm_swizzled_tile<V4_BLOCK_M, V4_BLOCK_N, V4_BLOCK_K>(
+        a_map, b_map, C, bm, bn, N, K);
+#endif
+}
+
 void check_gemm_tensors(const at::Tensor& a, const at::Tensor& b, const at::Tensor& c) {
     TORCH_CHECK(a.is_cuda() && b.is_cuda() && c.is_cuda(), "a, b and c must be CUDA tensors");
     TORCH_CHECK(a.device() == b.device() && a.device() == c.device(),
@@ -1056,9 +1074,11 @@ void bf16_gemm_v0(const at::Tensor& a, const at::Tensor& b, at::Tensor& c) {
 
 namespace {
 
+enum class OutputGrid { Ungrouped, Grouped2D, Grouped3D };
+
 template<int BM, int BN, int BK, int Threads, auto Kernel,
          std::size_t DynamicSharedBytes = 0, auto MakeTensorMap = make_tensor_map,
-         bool GroupOutputTiles = false>
+         OutputGrid GridLayout = OutputGrid::Ungrouped>
 void launch_bf16_gemm_tma(const at::Tensor& a, const at::Tensor& b, at::Tensor& c,
                          const char* name) {
     check_gemm_tensors(a, b, c);
@@ -1083,16 +1103,23 @@ void launch_bf16_gemm_tma(const at::Tensor& a, const at::Tensor& b, at::Tensor& 
 
     auto grid_x = M / BM;
     auto grid_y = N / BN;
-    if constexpr (GroupOutputTiles) {
+    std::size_t grid_z = 1;
+    if constexpr (GridLayout != OutputGrid::Ungrouped) {
         const auto groups_m = (grid_x + V5_GROUP_M - 1) / V5_GROUP_M;
         const auto groups_n = (grid_y + V5_GROUP_N - 1) / V5_GROUP_N;
         grid_x = V5_GROUP_M * V5_GROUP_N;
-        grid_y = groups_m * groups_n;
+        if constexpr (GridLayout == OutputGrid::Grouped3D) {
+            grid_y = groups_n;
+            grid_z = groups_m;
+        } else {
+            grid_y = groups_m * groups_n;
+        }
     }
     const auto* properties = at::cuda::getCurrentDeviceProperties();
     TORCH_CHECK(properties->major >= 9, name, " requires CUDA compute capability 9.0 or newer for TMA");
     TORCH_CHECK(grid_x <= static_cast<std::size_t>(properties->maxGridSize[0]) &&
-                    grid_y <= static_cast<std::size_t>(properties->maxGridSize[1]),
+                    grid_y <= static_cast<std::size_t>(properties->maxGridSize[1]) &&
+                    grid_z <= static_cast<std::size_t>(properties->maxGridSize[2]),
                 name, " exceeds the CUDA grid dimensions");
 
     const auto left = a.resolve_neg();
@@ -1117,7 +1144,8 @@ void launch_bf16_gemm_tma(const at::Tensor& a, const at::Tensor& b, at::Tensor& 
         }
     }
 
-    const dim3 grid(static_cast<unsigned int>(grid_x), static_cast<unsigned int>(grid_y));
+    const dim3 grid(static_cast<unsigned int>(grid_x), static_cast<unsigned int>(grid_y),
+                    static_cast<unsigned int>(grid_z));
     const cudaStream_t stream = c10::cuda::getCurrentCUDAStream();
     c.unsafeGetTensorImpl()->bump_version();
     Kernel<<<grid, Threads, DynamicSharedBytes, stream>>>(a_map, b_map, C, M, N, K);
@@ -1150,7 +1178,13 @@ void bf16_gemm_v4(const at::Tensor& a, const at::Tensor& b, at::Tensor& c) {
 void bf16_gemm_v5(const at::Tensor& a, const at::Tensor& b, at::Tensor& c) {
     launch_bf16_gemm_tma<V4_BLOCK_M, V4_BLOCK_N, V4_BLOCK_K, V4_THREADS,
                          bf16_gemm_kernel_v5, V4_DYNAMIC_SHARED_BYTES, make_tensor_map_swizzle_128B,
-                         true>(a, b, c, "bf16_gemm_v5");
+                         OutputGrid::Grouped2D>(a, b, c, "bf16_gemm_v5");
+}
+
+void bf16_gemm_v6(const at::Tensor& a, const at::Tensor& b, at::Tensor& c) {
+    launch_bf16_gemm_tma<V4_BLOCK_M, V4_BLOCK_N, V4_BLOCK_K, V4_THREADS,
+                         bf16_gemm_kernel_v6, V4_DYNAMIC_SHARED_BYTES, make_tensor_map_swizzle_128B,
+                         OutputGrid::Grouped3D>(a, b, c, "bf16_gemm_v6");
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
@@ -1174,5 +1208,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           pybind11::arg("a"), pybind11::arg("b"), pybind11::arg("c"));
     m.def("bf16_gemm_v5", &bf16_gemm_v5,
           "Write the BF16 TMA GEMM result into c using 4x8 groups of output tiles (forward only).",
+          pybind11::arg("a"), pybind11::arg("b"), pybind11::arg("c"));
+    m.def("bf16_gemm_v6", &bf16_gemm_v6,
+          "Write the BF16 TMA GEMM result into c using 4x8 tile groups in a 3D grid (forward only).",
           pybind11::arg("a"), pybind11::arg("b"), pybind11::arg("c"));
 }

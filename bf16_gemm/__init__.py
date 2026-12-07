@@ -72,6 +72,11 @@ def bf16_gemm_v5(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor) -> None:
     _load_extension().bf16_gemm_v5(a, b, c)
 
 
+def bf16_gemm_v6(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor) -> None:
+    """Write a @ b into c using 4×8 tile groups in a 3D grid."""
+    _load_extension().bf16_gemm_v6(a, b, c)
+
+
 bf16_gemm = bf16_gemm_cublas
 
 
@@ -91,6 +96,7 @@ _launchers: dict[str, Launch] = {
     "bf16_gemm_v3": bf16_gemm_v3,
     "bf16_gemm_v4": bf16_gemm_v4,
     "bf16_gemm_v5": bf16_gemm_v5,
+    "bf16_gemm_v6": bf16_gemm_v6,
 }
 
 
@@ -144,7 +150,7 @@ def benchmark(
                 tile_k = 16
             elif launch is bf16_gemm_v2 or launch is bf16_gemm_v3:
                 tile_k = 64
-            elif launch is bf16_gemm_v4 or launch is bf16_gemm_v5:
+            elif launch is bf16_gemm_v4 or launch is bf16_gemm_v5 or launch is bf16_gemm_v6:
                 tile_n, tile_k = 64, 64
             else:
                 tile_k = None
