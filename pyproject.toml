@@ -1,0 +1,35 @@
+# Linux x86_64 development environment for PyTorch CUDA extensions.
+# conda create -n cuda python=3.12 pip
+# conda activate cuda
+# python -m pip install -e .
+
+# Build with the system CUDA Toolkit 13.0 (nvcc) and a compatible C++
+# compiler such as GCC 12. Use an NVIDIA driver that supports CUDA 13.0.
+# Set CUDA_HOME=/usr/local/cuda-13.0 if PyTorch selects the wrong toolkit
+# or cannot find it automatically.
+
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gemm-diy"
+version = "0.1.0"
+readme = "README.md"
+requires-python = "==3.12.*"
+dependencies = [
+    # The official cu130 wheel keeps the install independent of pip index settings.
+    "torch @ https://download-r2.pytorch.org/whl/cu130/torch-2.14.1%2Bcu130-cp312-cp312-manylinux_2_28_x86_64.whl",
+    "numpy",
+    "setuptools>=64",  # Used by torch.utils.cpp_extension
+    "ninja",
+]
+
+[project.scripts]
+bf16-gemm-bench = "bf16_gemm:main"
+
+[tool.setuptools]
+packages = ["bf16_gemm"]
+
+[tool.setuptools.package-data]
+bf16_gemm = ["mma/*.cu"]

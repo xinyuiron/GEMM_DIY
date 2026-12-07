@@ -1,9 +1,10 @@
 // Build on the RTX 5090 host with CUDA 12.8 Update 1 or newer:
-// nvcc -std=c++17 -O3 -arch=sm_120a nvfp4_gemm_cublaslt_ref.cu -lcublasLt -lcublas -o nvfp4_gemm_cublaslt_ref
-// Usage: ./nvfp4_gemm_cublaslt_ref [--benchmark|--profile] [M N K]
-// ncu --profile-from-start off --set basic ./nvfp4_gemm_cublaslt_ref --profile M N K
+// nvcc -std=c++17 -O3 -gencode=arch=compute_120a,code=sm_120a nvfp4_gemm_cublaslt.cu -lcublasLt -lcublas -o nvfp4_gemm_cublaslt
+// Usage: ./nvfp4_gemm_cublaslt [--benchmark|--profile] [--row-major] [M N K]
+// ncu --profile-from-start off --set basic ./nvfp4_gemm_cublaslt --profile M N K
 
 #include <cublasLt.h>
+#include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <cuda_fp4.h>
@@ -22,6 +23,8 @@
 #include <vector>
 
 namespace {
+
+using bf16 = __nv_bfloat16;
 
 constexpr int kBlockSize = 16;
 constexpr float kFp4Max = 6.0f;
@@ -168,17 +171,34 @@ struct BenchmarkResources {
     }
 };
 
-// The result is column-major. The cuBLASLt descriptors use column-major order:
-// A's row-major M-by-K bytes are viewed as K-by-M, then transposed by op(A).
-// B's column-major K-by-N bytes already have the required order for op(B).
-std::vector<float> gemm_cublaslt(const Nvfp4Operand& a, const Nvfp4Operand& b,
-                                 int m, int n, int k, RunMode mode) {
-    const DeviceBuffer a_data(a.packed);
-    const DeviceBuffer b_data(b.packed);
-    const DeviceBuffer a_scales(a.scales);
-    const DeviceBuffer b_scales(b.scales);
-    std::vector<float> result(static_cast<std::size_t>(m) * n);
-    const DeviceBuffer output(result.size() * sizeof(float));
+// A column-major (A * B)^T occupies the same memory as a row-major A * B.
+// Swap the operand buffers and their scales to compute B^T * A^T in TN order.
+std::vector<bf16> gemm_cublaslt(const Nvfp4Operand& a, const Nvfp4Operand& b,
+                               int m, int n, int k, RunMode mode, bool row_major) {
+    const auto& lhs = row_major ? b : a;
+    const auto& rhs = row_major ? a : b;
+    const int output_rows = row_major ? n : m;
+    const int output_cols = row_major ? m : n;
+    constexpr std::size_t alignment = 16 / sizeof(bf16);
+    const std::size_t output_ld =
+        (static_cast<std::size_t>(output_rows) + alignment - 1) / alignment * alignment;
+    const std::size_t output_pitch = output_ld * sizeof(bf16);
+    const std::size_t row_bytes = static_cast<std::size_t>(output_rows) * sizeof(bf16);
+
+    // BF16 requires the logical row extent to be aligned as well as the stride.
+    // The scale buffer already includes padding to a multiple of 128 rows.
+    const std::size_t lhs_bytes = output_ld * (k / 2);
+    const DeviceBuffer a_data(lhs_bytes);
+    if (lhs_bytes != lhs.packed.size()) {
+        auto* padding = static_cast<std::uint8_t*>(a_data.data) + lhs.packed.size();
+        CUDA_CHECK(cudaMemset(padding, 0, lhs_bytes - lhs.packed.size()));
+    }
+    CUDA_CHECK(cudaMemcpy(a_data.data, lhs.packed.data(), lhs.packed.size(), cudaMemcpyHostToDevice));
+    const DeviceBuffer b_data(rhs.packed);
+    const DeviceBuffer a_scales(lhs.scales);
+    const DeviceBuffer b_scales(rhs.scales);
+    std::vector<bf16> result(static_cast<std::size_t>(m) * n);
+    const DeviceBuffer output(output_pitch * output_cols);
 
     LtDescriptors lt;
     CUBLAS_CHECK(cublasLtCreate(&lt.handle));
@@ -190,9 +210,9 @@ std::vector<float> gemm_cublaslt(const Nvfp4Operand& a, const Nvfp4Operand& b,
     set_matmul_attribute(lt.matmul, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, a_scales.data);
     set_matmul_attribute(lt.matmul, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, b_scales.data);
     // FP4 leading dimensions are in logical elements, even though the pointers address packed bytes.
-    CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&lt.a, CUDA_R_4F_E2M1, k, m, k));
-    CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&lt.b, CUDA_R_4F_E2M1, k, n, k));
-    CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&lt.output, CUDA_R_32F, m, n, m));
+    CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&lt.a, CUDA_R_4F_E2M1, k, output_ld, k));
+    CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&lt.b, CUDA_R_4F_E2M1, k, output_cols, k));
+    CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&lt.output, CUDA_R_16BF, output_ld, output_cols, output_ld));
 
     constexpr std::size_t workspace_limit = 32 * 1024 * 1024;
     CUBLAS_CHECK(cublasLtMatmulPreferenceCreate(&lt.preference));
@@ -285,7 +305,8 @@ std::vector<float> gemm_cublaslt(const Nvfp4Operand& a, const Nvfp4Operand& b,
         CUBLAS_CHECK(launch_matmul());
     }
 
-    CUDA_CHECK(cudaMemcpy(result.data(), output.data, result.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy2D(result.data(), row_bytes, output.data, output_pitch,
+                            row_bytes, output_cols, cudaMemcpyDeviceToHost));
     return result;
 }
 
@@ -300,8 +321,8 @@ float dequantize_element(const Nvfp4Operand& input, std::size_t outer, std::size
     return value * (static_cast<float>(scale) * input.tensor_scale);
 }
 
-bool check_result(const std::vector<float>& result, const Nvfp4Operand& a, const Nvfp4Operand& b,
-                  int m, int n, int k) {
+bool check_result(const std::vector<bf16>& result, const Nvfp4Operand& a, const Nvfp4Operand& b,
+                  int m, int n, int k, bool row_major) {
     const std::size_t k_tiles = (static_cast<std::size_t>(k) + 63) / 64;
     const int rows = std::min(m, 16);
     const int cols = std::min(n, 16);
@@ -318,13 +339,19 @@ bool check_result(const std::vector<float>& result, const Nvfp4Operand& a, const
                 const double rhs = dequantize_element(b, col, inner, k, k_tiles);
                 expected += lhs * rhs;
             }
-            const float actual = result[col * m + row];
+            const auto index = row_major ? row * n + col : col * m + row;
+            const float actual = __bfloat162float(result[index]);
             const double error = std::abs(actual - expected);
             max_abs_error = std::max(max_abs_error, error);
-            passed &= std::isfinite(actual) && error <= 1e-3 + 1e-3 * std::abs(expected);
+
+            // Allow the FP32 computation tolerance before rounding to BF16.
+            const double tolerance = 1e-3 + 1e-3 * std::abs(expected);
+            const float lower = __bfloat162float(__float2bfloat16_rn(static_cast<float>(expected - tolerance)));
+            const float upper = __bfloat162float(__float2bfloat16_rn(static_cast<float>(expected + tolerance)));
+            passed &= std::isfinite(actual) && actual >= lower && actual <= upper;
         }
     }
-    std::cout << "CPU reference (" << rows * cols << " outputs), max abs error: "
+    std::cout << "CPU reference (" << rows * cols << " outputs), max abs error vs unrounded reference: "
               << max_abs_error << (passed ? " [PASS]\n" : " [FAIL]\n");
     return passed;
 }
@@ -352,15 +379,19 @@ int main(int argc, char** argv) {
             mode = RunMode::Profile;
             ++first_dimension;
         }
+        const bool row_major = argc > first_dimension && std::string(argv[first_dimension]) == "--row-major";
+        if (row_major) {
+            ++first_dimension;
+        }
         const int dimension_count = argc - first_dimension;
         if (dimension_count != 0 && dimension_count != 3) {
-            throw std::invalid_argument("Usage: nvfp4_gemm_cublaslt_ref [--benchmark|--profile] [M N K]");
+            throw std::invalid_argument("Usage: nvfp4_gemm_cublaslt [--benchmark|--profile] [--row-major] [M N K]");
         }
         const int m = dimension_count ? parse_dimension(argv[first_dimension]) : 256;
         const int n = dimension_count ? parse_dimension(argv[first_dimension + 1]) : 192;
         const int k = dimension_count ? parse_dimension(argv[first_dimension + 2]) : 256;
         if (m % 4 != 0 || k % 32 != 0) {
-            throw std::invalid_argument("Require M divisible by 4 and K by 32 for 16-byte alignment");
+            throw std::invalid_argument("Require M divisible by 4 and K by 32 to match the DIY kernels");
         }
 
         int device = 0;
@@ -383,10 +414,10 @@ int main(int argc, char** argv) {
 
         const Nvfp4Operand a_nvfp4 = quantize_along_k(a, m, k, k, 1);
         const Nvfp4Operand b_nvfp4 = quantize_along_k(b, n, k, 1, n);
-        const auto result = gemm_cublaslt(a_nvfp4, b_nvfp4, m, n, k, mode);
+        const auto result = gemm_cublaslt(a_nvfp4, b_nvfp4, m, n, k, mode, row_major);
         std::cout << "A[" << m << ',' << k << "] @ B[" << k << ',' << n << "] -> D["
-                  << m << ',' << n << "] (column-major FP32)\n";
-        return check_result(result, a_nvfp4, b_nvfp4, m, n, k) ? 0 : 1;
+                  << m << ',' << n << "] (" << (row_major ? "row-major" : "column-major") << " BF16)\n";
+        return check_result(result, a_nvfp4, b_nvfp4, m, n, k, row_major) ? 0 : 1;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

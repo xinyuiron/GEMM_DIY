@@ -3,6 +3,7 @@
 
 #include <cuda.h>
 #include <cuda/barrier>
+#include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <cuda_fp4.h>
@@ -18,6 +19,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 namespace nvfp4_benchmark {
@@ -110,6 +112,8 @@ void report(BenchmarkResources& bench, const Launch& launch, int m, int n, int k
 }  // namespace nvfp4_benchmark
 
 namespace {
+
+using bf16 = __nv_bfloat16;
 
 constexpr int kBlockSize = 16;
 constexpr float kFp4Max = 6.0f;
@@ -261,13 +265,13 @@ CUtensorMap make_scale_tensor_map(void* data, int outer_size, int k, int tile_k)
 // in both buffers. Each byte contains two FP4 E2M1 values, low nibble first.
 // The FP8 scale buffers use the layout described by scale_offset() above.
 // alpha is the product of the two tensor-wide scales.
-// Write the row-major FP32 result at d[row * n + col], including partial edge tiles.
+// Write the row-major BF16 result at d[row * n + col], including partial edge tiles.
 template<int BM, int BN, int BK>
 __global__ void nvfp4_gemm_kernel(const __grid_constant__ CUtensorMap a_map,
                                  const __grid_constant__ CUtensorMap b_map,
                                  const __grid_constant__ CUtensorMap a_scale_map,
                                  const __grid_constant__ CUtensorMap b_scale_map,
-                                 float alpha, float* d, int m, int n, int k) {
+                                 float alpha, bf16* d, int m, int n, int k) {
 
     static_assert(BM == kScaleTileOuter && BN == kScaleTileOuter,
                   "Each CTA covers one outer scale tile per operand");
@@ -426,6 +430,7 @@ __global__ void nvfp4_gemm_kernel(const __grid_constant__ CUtensorMap a_map,
         __syncthreads();
     }
 
+    /* Original scalar BF16 writeback
     // store to global memory
     for (int i = 0; i < 4; ++i)
     {
@@ -441,10 +446,48 @@ __global__ void nvfp4_gemm_kernel(const __grid_constant__ CUtensorMap a_map,
 
                 if (row < m && col < n)
                 {
-                    d[static_cast<std::size_t>(row) * n + col] = alpha * accum[i][j][r];
+                    d[static_cast<std::size_t>(row) * n + col] =
+                        __float2bfloat16_rn(alpha * accum[i][j][r]);
                 }
             }
         }
+    }
+    */
+
+    // Even N keeps the address of each BF16 pair 4-byte aligned.
+    const auto store_output = [&](auto packed) {
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int row_start = m_start + (warp_id / 4) * 64 + i * 16 + lane_group;
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int col = n_start + (warp_id % 4) * 32 + j * 8 + 2 * lane_in_group;
+                #pragma unroll
+                for (int pair = 0; pair < 2; ++pair) {
+                    const int row = row_start + 8 * pair;
+                    if (row < m && col < n) {
+                        auto* dst = d + static_cast<std::size_t>(row) * n + col;
+                        const float first = alpha * accum[i][j][2 * pair];
+                        if constexpr (decltype(packed)::value) {
+                            const float second = alpha * accum[i][j][2 * pair + 1];
+                            *reinterpret_cast<__nv_bfloat162*>(dst) =
+                                __floats2bfloat162_rn(first, second);
+                        } else {
+                            dst[0] = __float2bfloat16_rn(first);
+                            if (col + 1 < n) {
+                                dst[1] = __float2bfloat16_rn(alpha * accum[i][j][2 * pair + 1]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    if ((n & 1) == 0) {
+        store_output(std::true_type{});
+    } else {
+        store_output(std::false_type{});
     }
 }
 
@@ -461,11 +504,11 @@ float dequantize_element(const Nvfp4Operand& input, std::size_t outer, std::size
     return value * (static_cast<float>(scale) * input.tensor_scale);
 }
 
-bool check_result(const std::vector<float>& result, const Nvfp4Operand& a, const Nvfp4Operand& b,
+bool check_result(const std::vector<bf16>& result, const Nvfp4Operand& a, const Nvfp4Operand& b,
                   int m, int n, int k) {
     // A NaN sentinel marks every output location before the validation launch.
     const auto nonfinite = std::find_if(result.begin(), result.end(),
-                                        [](float value) { return !std::isfinite(value); });
+                                        [](bf16 value) { return !std::isfinite(__bfloat162float(value)); });
     if (nonfinite != result.end()) {
         const auto index = static_cast<std::size_t>(nonfinite - result.begin());
         std::cerr << "[FAIL] Non-finite or unwritten D[" << index / n
@@ -489,17 +532,22 @@ bool check_result(const std::vector<float>& result, const Nvfp4Operand& a, const
                 const double rhs = dequantize_element(b, col, inner, k, k_tiles);
                 expected += lhs * rhs;
             }
-            const float actual = result[row * n + col];
+            const float actual = __bfloat162float(result[row * n + col]);
             const double error = std::abs(actual - expected);
             max_abs_error = std::max(max_abs_error, error);
-            if (passed && error > 1e-3 + 1e-3 * std::abs(expected)) {
+
+            // Allow the FP32 computation tolerance before rounding to BF16.
+            const double tolerance = 1e-3 + 1e-3 * std::abs(expected);
+            const float lower = __bfloat162float(__float2bfloat16_rn(static_cast<float>(expected - tolerance)));
+            const float upper = __bfloat162float(__float2bfloat16_rn(static_cast<float>(expected + tolerance)));
+            if (passed && (actual < lower || actual > upper)) {
                 std::cerr << "First sampled mismatch at D[" << row << ',' << col
                           << "]: GPU " << actual << ", CPU " << expected << '\n';
                 passed = false;
             }
         }
     }
-    std::cout << "CPU reference (" << rows * cols << " outputs), max abs error: "
+    std::cout << "CPU reference (" << rows * cols << " outputs), max abs error vs unrounded reference: "
               << max_abs_error << (passed ? " [PASS]\n" : " [FAIL]\n");
     return passed;
 }
@@ -510,8 +558,8 @@ bool run_gemm(const Nvfp4Operand& a, const Nvfp4Operand& b,
     const DeviceBuffer b_data(b.packed);
     const DeviceBuffer a_scales(a.scales);
     const DeviceBuffer b_scales(b.scales);
-    std::vector<float> result(static_cast<std::size_t>(m) * n);
-    const std::size_t output_bytes = result.size() * sizeof(float);
+    std::vector<bf16> result(static_cast<std::size_t>(m) * n);
+    const std::size_t output_bytes = result.size() * sizeof(bf16);
     const DeviceBuffer output(output_bytes);
     const float alpha = a.tensor_scale * b.tensor_scale;
 
@@ -530,7 +578,7 @@ bool run_gemm(const Nvfp4Operand& a, const Nvfp4Operand& b,
     const auto launch = [&] {
         nvfp4_gemm_kernel<tile_m, tile_n, tile_k><<<grid, block, 0, bench.stream>>>(
             a_map, b_map, a_scale_map, b_scale_map,
-            alpha, static_cast<float*>(output.data), m, n, k);
+            alpha, static_cast<bf16*>(output.data), m, n, k);
         return cudaGetLastError();
     };
 
@@ -607,7 +655,7 @@ int main(int argc, char** argv) {
         const Nvfp4Operand a_nvfp4 = quantize_along_k(a, m, k, k, 1);
         const Nvfp4Operand b_nvfp4 = quantize_along_k(b, n, k, 1, n);
         std::cout << "A[" << m << ',' << k << "] @ B[" << k << ',' << n << "] -> D["
-                  << m << ',' << n << "] (row-major FP32)\n";
+                  << m << ',' << n << "] (row-major BF16)\n";
         return run_gemm(a_nvfp4, b_nvfp4, m, n, k, mode) ? 0 : 1;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
