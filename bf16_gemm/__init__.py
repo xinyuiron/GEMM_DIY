@@ -2,6 +2,7 @@ import argparse
 import os
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
 from statistics import median
@@ -9,6 +10,16 @@ from statistics import median
 # from torch import Tensor
 import torch
 from torch.utils.cpp_extension import load
+
+
+_DEFAULT_SHAPES = (
+    (512, 512, 512),
+    (1024, 1024, 1024),
+    (2048, 2048, 2048),
+    (4096, 4096, 4096),
+    (8192, 8192, 8192),
+    (16384, 16384, 16384),
+)
 
 
 @lru_cache(maxsize=1)
@@ -65,6 +76,9 @@ _launchers: dict[str, Launch] = {
     "bf16_gemm_cublas": bf16_gemm_cublas,
     "torch.matmul": _torch_matmul,
     "bf16_gemm_v0": bf16_gemm_v0,
+    "bf16_gemm_v1": bf16_gemm_v1,
+    "bf16_gemm_v2": bf16_gemm_v2,
+    "bf16_gemm_v3": bf16_gemm_v3,
 }
 
 
@@ -102,6 +116,7 @@ def benchmark(
 
     results = []
     stream = torch.cuda.Stream(device=cuda_device)
+    supports_tma = torch.cuda.get_device_capability(stream.device)[0] >= 9
     with torch.cuda.stream(stream):
         generator = torch.Generator(device=stream.device).manual_seed(0)
         a = torch.randn((m, k), dtype=torch.bfloat16, device=stream.device, generator=generator)
@@ -112,7 +127,16 @@ def benchmark(
         end = torch.cuda.Event(enable_timing=True)
 
         for name, launch in _launchers.items():
-            if launch is bf16_gemm_v0 and (m % 128 or n % 128 or k % 16):
+            if launch is bf16_gemm_v0 or launch is bf16_gemm_v1:
+                tile_k = 16
+            elif launch is bf16_gemm_v2 or launch is bf16_gemm_v3:
+                tile_k = 64
+            else:
+                tile_k = None
+
+            if tile_k is not None and (
+                m % 128 or n % 128 or k % tile_k or (launch is not bf16_gemm_v0 and not supports_tma)
+            ):
                 continue
             for _ in range(warmup):
                 launch(a, b, c)
@@ -150,17 +174,40 @@ def main() -> None:
     parser.add_argument("--warmup", type=int, default=20)
     parser.add_argument("--iterations", type=int, default=100)
     parser.add_argument("--samples", type=int, default=7)
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=Path("benchmark_results.txt"),
+        help="Append benchmark results to this file (default: %(default)s).",
+    )
     args = parser.parse_args()
 
-    for m, n, k in args.shape or [(2048, 2048, 2048)]:
-        results = benchmark(
-            m, n, k, device=args.device, warmup=args.warmup,
-            iterations=args.iterations, samples=args.samples,
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    with args.output.open("a", encoding="utf-8") as output:
+        print(
+            f"\n{datetime.now().astimezone().isoformat(timespec='seconds')} "
+            f"device={args.device} warmup={args.warmup} "
+            f"iterations={args.iterations} samples={args.samples}",
+            file=output,
+            flush=True,
         )
-        print(f"M={m} N={n} K={k}")
-        print(f"{'Implementation':<24} {'µs/GEMM':>12} {'TFLOP/s':>12}")
-        for result in results:
-            print(f"{result.name:<24} {result.latency_us:>12.3f} {result.tflops:>12.3f}")
+        for m, n, k in args.shape or _DEFAULT_SHAPES:
+            results = benchmark(
+                m, n, k, device=args.device, warmup=args.warmup,
+                iterations=args.iterations, samples=args.samples,
+            )
+            lines = [
+                f"M={m} N={n} K={k}",
+                f"{'Implementation':<24} {'µs/GEMM':>12} {'TFLOP/s':>12}",
+            ]
+            lines.extend(
+                f"{result.name:<24} {result.latency_us:>12.3f} {result.tflops:>12.3f}"
+                for result in results
+            )
+            report = "\n".join(lines)
+            print(report)
+            print(report, file=output, flush=True)
+    print(f"Results appended to {args.output.resolve()}")
 
 
 if __name__ == "__main__":
