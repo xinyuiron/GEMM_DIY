@@ -62,6 +62,16 @@ def bf16_gemm_v3(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor) -> None:
     _load_extension().bf16_gemm_v3(a, b, c)
 
 
+def bf16_gemm_v4(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor) -> None:
+    """Write a @ b into c using the double-buffered TMA kernel with 128B swizzle."""
+    _load_extension().bf16_gemm_v4(a, b, c)
+
+
+def bf16_gemm_v5(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor) -> None:
+    """Write a @ b into c using 4×8 groups of output tiles."""
+    _load_extension().bf16_gemm_v5(a, b, c)
+
+
 bf16_gemm = bf16_gemm_cublas
 
 
@@ -79,6 +89,8 @@ _launchers: dict[str, Launch] = {
     "bf16_gemm_v1": bf16_gemm_v1,
     "bf16_gemm_v2": bf16_gemm_v2,
     "bf16_gemm_v3": bf16_gemm_v3,
+    "bf16_gemm_v4": bf16_gemm_v4,
+    "bf16_gemm_v5": bf16_gemm_v5,
 }
 
 
@@ -127,15 +139,18 @@ def benchmark(
         end = torch.cuda.Event(enable_timing=True)
 
         for name, launch in _launchers.items():
+            tile_n = 128
             if launch is bf16_gemm_v0 or launch is bf16_gemm_v1:
                 tile_k = 16
             elif launch is bf16_gemm_v2 or launch is bf16_gemm_v3:
                 tile_k = 64
+            elif launch is bf16_gemm_v4 or launch is bf16_gemm_v5:
+                tile_n, tile_k = 64, 64
             else:
                 tile_k = None
 
             if tile_k is not None and (
-                m % 128 or n % 128 or k % tile_k or (launch is not bf16_gemm_v0 and not supports_tma)
+                m % 128 or n % tile_n or k % tile_k or (launch is not bf16_gemm_v0 and not supports_tma)
             ):
                 continue
             for _ in range(warmup):
