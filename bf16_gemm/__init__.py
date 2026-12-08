@@ -1,6 +1,6 @@
 import argparse
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from functools import lru_cache
@@ -98,8 +98,13 @@ def bf16_gemm_v8(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor) -> None:
 
 
 def bf16_gemm_v9(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor) -> None:
-    """Write a @ b into c using x2 B loads and a TMA store."""
+    """Write a @ b into c using triple-buffered TMA loads."""
     _load_extension().bf16_gemm_v9(a, b, c)
+
+
+def bf16_gemm_v10(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor) -> None:
+    """Write a @ b into c using 64×128×64 tiles and double-buffered TMA loads."""
+    _load_extension().bf16_gemm_v10(a, b, c)
 
 
 bf16_gemm = bf16_gemm_cublas
@@ -130,7 +135,10 @@ _launchers: dict[str, Launch] = {
     "bf16_gemm_v2": bf16_gemm_v2,
     "bf16_gemm_v3": bf16_gemm_v3,
     **{launch.__name__: launch for launch in _swizzled_launchers},
+    "bf16_gemm_v10": bf16_gemm_v10,
 }
+
+_optional_kernel_names = frozenset(f"bf16_gemm_v{version}" for version in range(5))
 
 
 def register_kernel(name: str, launch: Launch) -> None:
@@ -138,6 +146,27 @@ def register_kernel(name: str, launch: Launch) -> None:
     if name in _launchers:
         raise ValueError(f"A launcher named {name!r} is already registered")
     _launchers[name] = launch
+
+
+def _select_launchers(kernels: Sequence[str] | None) -> dict[str, Launch]:
+    if kernels is None:
+        return {name: launch for name, launch in _launchers.items() if name not in _optional_kernel_names}
+    if isinstance(kernels, str):
+        kernels = (kernels,)
+
+    selected: dict[str, Launch] = {}
+    for name in kernels:
+        full_name = name if name in _launchers or name.startswith("bf16_gemm_") else f"bf16_gemm_{name}"
+        if full_name in _launchers:
+            selected[full_name] = _launchers[full_name]
+            continue
+
+        variants = {key: launch for key, launch in _launchers.items() if key.startswith(f"{full_name}_")}
+        if not variants:
+            choices = ", ".join(key.removeprefix("bf16_gemm_") for key in _launchers)
+            raise ValueError(f"Unknown kernel {name!r}. Choose from {choices}.")
+        selected.update(variants)
+    return selected
 
 
 @dataclass(frozen=True)
@@ -157,14 +186,16 @@ def benchmark(
     warmup: int = 20,
     iterations: int = 100,
     samples: int = 7,
+    kernels: Sequence[str] | None = None,
 ) -> list[BenchmarkResult]:
-    """Measure median GPU time per GEMM across CUDA Graph replays."""
+    """Measure selected kernels across CUDA Graph replays."""
     if min(m, n, k, warmup, iterations, samples) < 1:
         raise ValueError("Matrix dimensions and benchmark counts must be positive")
     cuda_device = torch.device(device)
     if cuda_device.type != "cuda":
         raise ValueError("The BF16 GEMM benchmark requires a CUDA device")
 
+    launchers = _select_launchers(kernels)
     results = []
     stream = torch.cuda.Stream(device=cuda_device)
     supports_tma = torch.cuda.get_device_capability(stream.device)[0] >= 9
@@ -177,19 +208,21 @@ def benchmark(
         start = torch.cuda.Event(enable_timing=True)
         end = torch.cuda.Event(enable_timing=True)
 
-        for name, launch in _launchers.items():
-            tile_n = 128
+        for name, launch in launchers.items():
+            tile_m, tile_n = 128, 128
             if launch is bf16_gemm_v0 or launch is bf16_gemm_v1:
                 tile_k = 16
             elif launch is bf16_gemm_v2 or launch is bf16_gemm_v3:
                 tile_k = 64
             elif any(launch is kernel for kernel in _swizzled_launchers):
                 tile_n, tile_k = 64, 64
+            elif launch is bf16_gemm_v10:
+                tile_m, tile_k = 64, 64
             else:
                 tile_k = None
 
             if tile_k is not None and (
-                m % 128 or n % tile_n or k % tile_k or (launch is not bf16_gemm_v0 and not supports_tma)
+                m % tile_m or n % tile_n or k % tile_k or (launch is not bf16_gemm_v0 and not supports_tma)
             ):
                 continue
             for _ in range(warmup):
@@ -224,6 +257,13 @@ def benchmark(
 def main() -> None:
     parser = argparse.ArgumentParser(description="Compare BF16 GEMM launchers on CUDA.")
     parser.add_argument("--shape", nargs=3, type=int, action="append", metavar=("M", "N", "K"))
+    parser.add_argument(
+        "--kernel",
+        nargs="+",
+        action="extend",
+        metavar="NAME",
+        help="Select kernels by name, including v6 for all V6 variants. Defaults to cuBLAS, torch.matmul, and V5 onward.",
+    )
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--warmup", type=int, default=20)
     parser.add_argument("--iterations", type=int, default=100)
@@ -235,20 +275,24 @@ def main() -> None:
         help="Append benchmark results to this file (default: %(default)s).",
     )
     args = parser.parse_args()
+    try:
+        kernels = tuple(_select_launchers(args.kernel))
+    except ValueError as error:
+        parser.error(str(error))
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with args.output.open("a", encoding="utf-8") as output:
         print(
             f"\n{datetime.now().astimezone().isoformat(timespec='seconds')} "
             f"device={args.device} warmup={args.warmup} "
-            f"iterations={args.iterations} samples={args.samples}",
+            f"iterations={args.iterations} samples={args.samples} kernels={','.join(kernels)}",
             file=output,
             flush=True,
         )
         for m, n, k in args.shape or _DEFAULT_SHAPES:
             results = benchmark(
                 m, n, k, device=args.device, warmup=args.warmup,
-                iterations=args.iterations, samples=args.samples,
+                iterations=args.iterations, samples=args.samples, kernels=kernels,
             )
             lines = [
                 f"M={m} N={n} K={k}",
