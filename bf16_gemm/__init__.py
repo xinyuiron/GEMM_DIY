@@ -92,6 +92,11 @@ def bf16_gemm_v7(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor) -> None:
     _load_extension().bf16_gemm_v7(a, b, c)
 
 
+def bf16_gemm_v8(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor) -> None:
+    """Write a @ b into 16-byte aligned c using 64×64×64 tiles and three TMA stages."""
+    _load_extension().bf16_gemm_v8(a, b, c)
+
+
 def bf16_gemm_v10_5(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor) -> None:
     """Write a @ b into 16-byte aligned c using N stripes and 128-bit global stores."""
     _load_extension().bf16_gemm_v10_5(a, b, c)
@@ -123,6 +128,7 @@ _launchers: dict[str, Launch] = {
     "bf16_gemm_v2": bf16_gemm_v2,
     "bf16_gemm_v3": bf16_gemm_v3,
     **{launch.__name__: launch for launch in _swizzled_launchers},
+    "bf16_gemm_v8": bf16_gemm_v8,
     "bf16_gemm_v10_5": bf16_gemm_v10_5,
 }
 
@@ -217,6 +223,8 @@ def benchmark(
                 tile_k = 64
             elif any(launch is kernel for kernel in _swizzled_launchers):
                 tile_n, tile_k = 64, 64
+            elif launch is bf16_gemm_v8:
+                tile_m, tile_n, tile_k = 64, 64, 64
             elif launch is bf16_gemm_v10_5:
                 tile_m, tile_k = 64, 64
             else:
