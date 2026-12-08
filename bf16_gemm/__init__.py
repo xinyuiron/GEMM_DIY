@@ -98,7 +98,7 @@ def bf16_gemm_v8(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor) -> None:
 
 
 def bf16_gemm_v9(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor) -> None:
-    """Write a @ b into c using 8×4 tile groups and B fragment prefetching."""
+    """Write a @ b into c using x2 B loads and a TMA store."""
     _load_extension().bf16_gemm_v9(a, b, c)
 
 
