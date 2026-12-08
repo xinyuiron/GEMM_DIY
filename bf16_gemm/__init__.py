@@ -97,6 +97,11 @@ def bf16_gemm_v8(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor) -> None:
     _load_extension().bf16_gemm_v8(a, b, c)
 
 
+def bf16_gemm_v9(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor) -> None:
+    """Write a @ b into c using 8×4 tile groups and B fragment prefetching."""
+    _load_extension().bf16_gemm_v9(a, b, c)
+
+
 bf16_gemm = bf16_gemm_cublas
 
 
@@ -110,6 +115,7 @@ _swizzled_launchers = (
     bf16_gemm_v6_4x16,
     bf16_gemm_v7,
     bf16_gemm_v8,
+    bf16_gemm_v9,
 )
 
 def _torch_matmul(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor) -> None:

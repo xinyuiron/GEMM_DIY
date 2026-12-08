@@ -1,6 +1,6 @@
 # BF16 GEMM 后续优化
 
-以 V6 `8×4` 为大矩阵基线。两组 Nsight Compute 报告显示，这个版本的 DRAM 总流量已经接近或低于 cuBLAS。历史报告中的 `v7_8x4` 对应现在的 `bf16_gemm_v6_8x4`。
+以 V6 `8×4` 为大矩阵基线。两组 Nsight Compute 报告显示，这个版本的 DRAM 总流量已经接近或低于 cuBLAS。 [8192³ 报告](../ncu_reports/v6_8x4_8192.ncu-rep) · [16384³ 报告](../ncu_reports/v6_8x4_16384.ncu-rep)
 
 | 尺寸 | V6 `8×4` 相比 V5 的 L2 总体命中率 | V6 `8×4` 和 cuBLAS 的 DRAM 总流量（估算） | V6 `8×4` 和 cuBLAS 的 NCU 耗时 |
 | --- | --- | --- | --- |
