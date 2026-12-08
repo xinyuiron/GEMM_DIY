@@ -93,7 +93,7 @@ def bf16_gemm_v6_5(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor) -> None:
 
 
 def bf16_gemm_v6_7(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor) -> None:
-    """Write a @ b into 16-byte aligned c with alternating A and B fragment loads."""
+    """Write a @ b into 16-byte aligned c using x4 B fragment loads and 128-bit global stores."""
     _load_extension().bf16_gemm_v6_7(a, b, c)
 
 

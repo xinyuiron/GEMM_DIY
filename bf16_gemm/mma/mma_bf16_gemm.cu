@@ -1723,39 +1723,6 @@ __global__ void __launch_bounds__(V6_7_THREADS)
         return ready.arrive();
     };
 
-    auto load_a_fragment = [&](int bk_tile_idx, int i, std::uint32_t (&a_fragment)[4]) {
-        const auto a_smem_lane_m = warp_m * 64 + i * 16 + lane_id % 16;
-        const auto a_smem_lane_k_logic = bk_tile_idx * 16 + (lane_id / 16) * 8;
-        // XOR the 16-byte chunk index with the tile-local row modulo 8.
-        const auto a_smem_lane_k_physical = a_smem_lane_k_logic ^ ((a_smem_lane_m & 7) * 8);
-
-        const auto a_smem_lane_ptr = static_cast<std::uint32_t>(
-            __cvta_generic_to_shared(&a_smem[curr_stage][a_smem_lane_m][a_smem_lane_k_physical]));
-
-        asm volatile(
-            "ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0, %1, %2, %3}, [%4];\n"
-            : "=r"(a_fragment[0]), "=r"(a_fragment[1]), "=r"(a_fragment[2]), "=r"(a_fragment[3])
-            : "r"(a_smem_lane_ptr)
-            : "memory"
-        );
-    };
-
-    auto load_b_fragment = [&](int bk_tile_idx, int j, std::uint32_t (&b_fragment)[2]) {
-        const auto b_smem_lane_k = bk_tile_idx * 16 + lane_id % 16;
-        const auto b_smem_lane_n_logic = warp_n * 32 + j * 8;
-        const auto b_smem_lane_n_physical = b_smem_lane_n_logic ^ ((b_smem_lane_k & 7) * 8);
-
-        const auto b_smem_lane_ptr = static_cast<std::uint32_t>(
-            __cvta_generic_to_shared(&b_smem[curr_stage][b_smem_lane_k][b_smem_lane_n_physical]));
-
-        asm volatile(
-            "ldmatrix.sync.aligned.x2.trans.m8n8.shared.b16 {%0, %1}, [%2];\n"
-            : "=r"(b_fragment[0]), "=r"(b_fragment[1])
-            : "r"(b_smem_lane_ptr)
-            : "memory"
-        );
-    };
-
     if (tid == 0)
     {
         init(&tma_ready[0], blockDim.x * blockDim.y);
@@ -1777,13 +1744,43 @@ __global__ void __launch_bounds__(V6_7_THREADS)
         #pragma unroll
         for (int bk_tile_idx = 0; bk_tile_idx < NUM_BK_TILES; ++bk_tile_idx)
         {
-            // Issue an A and a B load per fragment before using the register tiles.
             #pragma unroll
-            for (int fragment = 0; fragment < 4; ++fragment)
+            for (int i = 0; i < 4; ++i)
             {
-                load_a_fragment(bk_tile_idx, fragment, a_reg[fragment]);
-                load_b_fragment(bk_tile_idx, fragment, b_reg[fragment]);
+                const auto a_smem_lane_m = warp_m * 64 + i * 16 + lane_id % 16;
+                const auto a_smem_lane_k_logic = bk_tile_idx * 16 + (lane_id / 16) * 8;
+                // XOR the 16-byte chunk index with the tile-local row modulo 8.
+                const auto a_smem_lane_k_physical = a_smem_lane_k_logic ^ ((a_smem_lane_m & 7) * 8);
+
+                const auto a_smem_lane_ptr = static_cast<std::uint32_t>(
+                    __cvta_generic_to_shared(&a_smem[curr_stage][a_smem_lane_m][a_smem_lane_k_physical]));
+
+                asm volatile(
+                    "ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+                    : "=r"(a_reg[i][0]), "=r"(a_reg[i][1]), "=r"(a_reg[i][2]), "=r"(a_reg[i][3])
+                    : "r"(a_smem_lane_ptr)
+                    : "memory"
+                );
             }
+
+            #pragma unroll
+            for (int j = 0; j < 4; j += 2)
+            {
+                const auto b_smem_lane_k = bk_tile_idx * 16 + lane_id % 16;
+                const auto b_smem_lane_n_logic = warp_n * 32 + j * 8 + (lane_id / 16) * 8;
+                const auto b_smem_lane_n_physical = b_smem_lane_n_logic ^ ((b_smem_lane_k & 7) * 8);
+
+                const auto b_smem_lane_ptr = static_cast<std::uint32_t>(
+                    __cvta_generic_to_shared(&b_smem[curr_stage][b_smem_lane_k][b_smem_lane_n_physical]));
+
+                asm volatile(
+                    "ldmatrix.sync.aligned.x4.trans.m8n8.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+                    : "=r"(b_reg[j][0]), "=r"(b_reg[j][1]), "=r"(b_reg[j + 1][0]), "=r"(b_reg[j + 1][1])
+                    : "r"(b_smem_lane_ptr)
+                    : "memory"
+                );
+            }
+
             #pragma unroll
             for (int i = 0; i < 4; ++i)
             {
@@ -3271,7 +3268,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "Write the BF16 GEMM result into 16-byte aligned c using 128-bit global stores (forward only).",
           pybind11::arg("a"), pybind11::arg("b"), pybind11::arg("c"));
     m.def("bf16_gemm_v6_7", &bf16_gemm_v6_7,
-          "Write the BF16 GEMM result into c with alternating A and B fragment loads (forward only).",
+          "Write the BF16 GEMM result into c using x4 B fragment loads and 128-bit global stores (forward only).",
           pybind11::arg("a"), pybind11::arg("b"), pybind11::arg("c"));
     m.def("bf16_gemm_v7", &bf16_gemm_v7,
           "Write the BF16 GEMM result into c using 8x4 tile groups and x4 B loads (forward only).",
