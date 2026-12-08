@@ -165,3 +165,36 @@ V0 的常规计算路径处理完整 tile，要求 `M` 和 `N` 是 128 的倍数
 两套 A、B 缓冲区共需 64 KiB 动态 shared memory。launcher 用 `cudaFuncSetAttribute()` 开启所需容量，并在 launch 时申请 64 KiB。静态存放的两个 barrier 单独计入每个 block 的用量。以 RTX 5090 为目标时，这个用量只允许一个 V3 block 驻留在同一个 SM，因此双缓冲的收益需要通过实测判断。 [CUDA shared memory 容量与分配规则](https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/compute-capabilities.html)
 
 Python 入口为 `bf16_gemm_v3(a, b, c)`，结果写入调用方预分配的 `c`。完整 tile 要求 `M`、`N` 是 128 的倍数，`K` 是 64 的倍数。
+
+## Kernel V4
+
+[`bf16_gemm_kernel_v4`](mma_bf16_gemm.cu#L792) 把 block tile 改为 `128 × 64 × 64`，每个 block 用 128 个线程，4 个 warp 各计算一个 `64 × 32` 的输出区域。A、B 继续用 TMA 双缓冲，两套 tile 共占 48 KiB 动态 shared memory。
+
+TMA 加载 A、B 时使用 **128B swizzle**。从 shared memory 到寄存器时，`ldmatrix` 用 tile 内的行号转换列下标 `col ^ ((row & 7) * 8)`，使原本落在同组 bank 的行段分散。Python 入口为 `bf16_gemm_v4(a, b, c)`。V4 到 V8 的完整 tile 要求均为 `M` 是 128 的倍数、`N` 和 `K` 是 64 的倍数。 [TMA 和 swizzle 笔记](../tma_tutorial.md)
+
+## Kernel V5
+
+[`bf16_gemm_kernel_v5`](mma_bf16_gemm.cu#L968) 延续 V4 的 tile 和主循环，将 C 的输出 tile 按 **M 方向 4 行、N 方向 8 列**分组。二维 grid 的 `blockIdx.x` 表示组内位置，`blockIdx.y` 表示组号。组内先遍历 M，同列的 4 个 block 访问同一段 B，同一行的 8 个 block 访问同一段 A。这样安排是为了让相邻 block 更容易通过 L2 复用输入。尾组里超出范围的 block 会直接退出。Python 入口为 `bf16_gemm_v5(a, b, c)`。
+
+## Kernel V6
+
+[`bf16_gemm_kernel_v6`](mma_bf16_gemm.cu#L1157) 沿用 V5 的二维 grid，把分组大小改成模板参数。在同一套 TMA、`ldmatrix` 和 MMA 计算下，可以比较三种分组对 A、B 的复用。后续版本采用 **`8×4`** 作为大矩阵基线。
+
+| 分组（M × N） | Python 入口 | 组内复用 |
+| --- | --- | --- |
+| `4×4` | `bf16_gemm_v6_4x4(a, b, c)` | 每段 A、B 各供 4 个 block 使用 |
+| `8×4` | `bf16_gemm_v6_8x4(a, b, c)` | 每段 A 供 4 个 block 使用，B 供 8 个 |
+| `4×16` | `bf16_gemm_v6_4x16(a, b, c)` | 每段 A 供 16 个 block 使用，B 供 4 个 |
+
+## Kernel V7
+
+[`bf16_gemm_kernel_v7`](mma_bf16_gemm.cu#L1346) 在 V6 `8×4` 的基础上，合并 **B 从 shared memory 到寄存器**的两次相邻加载。每个 warp 的每个 `k16` 子步，把四条 `ldmatrix.x2.trans` 换成两条 `ldmatrix.x4.trans`。每条加载相邻两个 `16×8` 的 B fragment，lane 0–15 和 16–31 分别提供两块的行地址。四个输出寄存器按两两一组交给原有 MMA。Python 入口为 `bf16_gemm_v7(a, b, c)`。
+
+## Kernel V8
+
+[`bf16_gemm_kernel_v8`](mma_bf16_gemm.cu#L1535) 沿用 V7 的主循环，改变 **C 从寄存器到全局内存**的写回路径。
+
+1. K 循环结束后，复用已读完的 `a_smem[0]` 存放 16 KiB 的 C tile。每个 warp 将 FP32 累加值转成 BF16，再用一条 `stmatrix.m8n8.x4` 将相邻两个 `16×8` fragment 写入采用 128B swizzle 的 shared memory。
+2. 所有线程执行 `fence_proxy_async` 和 `__syncthreads()`。线程 0 用 `c_map` 发起一次二维 TMA store，把整个 `128×64` tile 写回，并通过 `commit_group` 和 `wait_group 0` 等待完成。TMA 在写回时撤销 swizzle，使全局 C 保持行主序。
+
+Python 入口为 `bf16_gemm_v8(a, b, c)`，C 的起始地址需要 16B 对齐。V4–V8 的入口都写入调用方预分配的 `c`，并已注册到默认 [benchmark](../README.md#benchmark)。

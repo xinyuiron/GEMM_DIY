@@ -72,24 +72,29 @@ def bf16_gemm_v5(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor) -> None:
     _load_extension().bf16_gemm_v5(a, b, c)
 
 
-def bf16_gemm_v6(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor) -> None:
-    """Write a @ b into c using 4×8 tile groups in a 3D grid."""
-    _load_extension().bf16_gemm_v6(a, b, c)
-
-
-def bf16_gemm_v7_4x4(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor) -> None:
+def bf16_gemm_v6_4x4(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor) -> None:
     """Write a @ b into c using 4×4 groups of output tiles."""
-    _load_extension().bf16_gemm_v7_4x4(a, b, c)
+    _load_extension().bf16_gemm_v6_4x4(a, b, c)
 
 
-def bf16_gemm_v7_8x4(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor) -> None:
+def bf16_gemm_v6_8x4(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor) -> None:
     """Write a @ b into c using 8×4 groups of output tiles."""
-    _load_extension().bf16_gemm_v7_8x4(a, b, c)
+    _load_extension().bf16_gemm_v6_8x4(a, b, c)
 
 
-def bf16_gemm_v7_4x16(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor) -> None:
+def bf16_gemm_v6_4x16(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor) -> None:
     """Write a @ b into c using 4×16 groups of output tiles."""
-    _load_extension().bf16_gemm_v7_4x16(a, b, c)
+    _load_extension().bf16_gemm_v6_4x16(a, b, c)
+
+
+def bf16_gemm_v7(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor) -> None:
+    """Write a @ b into c using 8×4 tile groups and x4 B loads."""
+    _load_extension().bf16_gemm_v7(a, b, c)
+
+
+def bf16_gemm_v8(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor) -> None:
+    """Write a @ b into c using 8×4 tile groups and a TMA store."""
+    _load_extension().bf16_gemm_v8(a, b, c)
 
 
 bf16_gemm = bf16_gemm_cublas
@@ -100,10 +105,11 @@ Launch = Callable[[torch.Tensor, torch.Tensor, torch.Tensor], None]
 _swizzled_launchers = (
     bf16_gemm_v4,
     bf16_gemm_v5,
-    bf16_gemm_v6,
-    bf16_gemm_v7_4x4,
-    bf16_gemm_v7_8x4,
-    bf16_gemm_v7_4x16,
+    bf16_gemm_v6_4x4,
+    bf16_gemm_v6_8x4,
+    bf16_gemm_v6_4x16,
+    bf16_gemm_v7,
+    bf16_gemm_v8,
 )
 
 def _torch_matmul(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor) -> None:
