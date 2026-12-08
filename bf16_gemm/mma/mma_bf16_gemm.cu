@@ -73,12 +73,13 @@ constexpr int V6_5_THREADS = 128;
 constexpr std::size_t V6_5_DYNAMIC_SHARED_BYTES =
     2 * (V6_5_BLOCK_M + V6_5_BLOCK_N) * V6_5_BLOCK_K * sizeof(__nv_bfloat16);
 
-constexpr int V6_7_BLOCK_M = 128;
-constexpr int V6_7_BLOCK_N = 64;
-constexpr int V6_7_BLOCK_K = 64;
-constexpr int V6_7_THREADS = 128;
-constexpr std::size_t V6_7_DYNAMIC_SHARED_BYTES =
-    2 * (V6_7_BLOCK_M + V6_7_BLOCK_N) * V6_7_BLOCK_K * sizeof(__nv_bfloat16);
+constexpr int V6_8_BLOCK_M = 128;
+constexpr int V6_8_BLOCK_N = 64;
+constexpr int V6_8_BLOCK_K = 64;
+constexpr int V6_8_THREADS = 128;
+constexpr std::size_t V6_8_N_STRIPE = 16;
+constexpr std::size_t V6_8_DYNAMIC_SHARED_BYTES =
+    2 * (V6_8_BLOCK_M + V6_8_BLOCK_N) * V6_8_BLOCK_K * sizeof(__nv_bfloat16);
 
 constexpr int V7_BLOCK_M = 128;
 constexpr int V7_BLOCK_N = 64;
@@ -1632,26 +1633,21 @@ __global__ void __launch_bounds__(V6_5_THREADS)
 #endif
 }
 
-template<std::size_t GroupM, std::size_t GroupN>
-__global__ void __launch_bounds__(V6_7_THREADS)
-    bf16_gemm_kernel_v6_7(const __grid_constant__ CUtensorMap a_map,
+__global__ void __launch_bounds__(V6_8_THREADS)
+    bf16_gemm_kernel_v6_8(const __grid_constant__ CUtensorMap a_map,
                         const __grid_constant__ CUtensorMap b_map,
                         at::BFloat16* C, std::size_t M, std::size_t N, std::size_t K)
 {
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900
-    constexpr int BM = V6_7_BLOCK_M;
-    constexpr int BN = V6_7_BLOCK_N;
-    constexpr int BK = V6_7_BLOCK_K;
+    constexpr int BM = V6_8_BLOCK_M;
+    constexpr int BN = V6_8_BLOCK_N;
+    constexpr int BK = V6_8_BLOCK_K;
 
     const auto tiles_m = M / BM;
     const auto tiles_n = N / BN;
-    const auto groups_n = (tiles_n + GroupN - 1) / GroupN;
-    const auto group_m = blockIdx.y / groups_n;
-    const auto group_n = blockIdx.y % groups_n;
-
-    // Consecutive blocks within a group visit M tiles first and share the same B tile.
-    const auto bm = group_m * GroupM + blockIdx.x % GroupM;
-    const auto bn = group_n * GroupN + blockIdx.x / GroupM;
+    // Visit N tiles first within each stripe so neighboring blocks share the same A tile.
+    const auto bm = blockIdx.x / V6_8_N_STRIPE;
+    const auto bn = blockIdx.y * V6_8_N_STRIPE + blockIdx.x % V6_8_N_STRIPE;
     if (bm >= tiles_m || bn >= tiles_n) {
         return;
     }
@@ -1764,18 +1760,18 @@ __global__ void __launch_bounds__(V6_7_THREADS)
             }
 
             #pragma unroll
-            for (int j = 0; j < 4; j += 2)
+            for (int j = 0; j < 4; ++j)
             {
                 const auto b_smem_lane_k = bk_tile_idx * 16 + lane_id % 16;
-                const auto b_smem_lane_n_logic = warp_n * 32 + j * 8 + (lane_id / 16) * 8;
+                const auto b_smem_lane_n_logic = warp_n * 32 + j * 8;
                 const auto b_smem_lane_n_physical = b_smem_lane_n_logic ^ ((b_smem_lane_k & 7) * 8);
 
                 const auto b_smem_lane_ptr = static_cast<std::uint32_t>(
                     __cvta_generic_to_shared(&b_smem[curr_stage][b_smem_lane_k][b_smem_lane_n_physical]));
 
                 asm volatile(
-                    "ldmatrix.sync.aligned.x4.trans.m8n8.shared.b16 {%0, %1, %2, %3}, [%4];\n"
-                    : "=r"(b_reg[j][0]), "=r"(b_reg[j][1]), "=r"(b_reg[j + 1][0]), "=r"(b_reg[j + 1][1])
+                    "ldmatrix.sync.aligned.x2.trans.m8n8.shared.b16 {%0, %1}, [%2];\n"
+                    : "=r"(b_reg[j][0]), "=r"(b_reg[j][1])
                     : "r"(b_smem_lane_ptr)
                     : "memory"
                 );
@@ -1859,7 +1855,7 @@ __global__ void __launch_bounds__(V6_7_THREADS)
     // Each lane owns one 16-byte segment of an output row.
     #pragma unroll
     for (int c_smem_m = tid / CHUNKS_PER_ROW; c_smem_m < BM;
-         c_smem_m += V6_7_THREADS / CHUNKS_PER_ROW)
+         c_smem_m += V6_8_THREADS / CHUNKS_PER_ROW)
     {
         const int c_smem_n_physical = c_smem_n ^ ((c_smem_m & 7) * 8);
         const auto c_smem_ptr = static_cast<std::uint32_t>(
@@ -3193,11 +3189,11 @@ void bf16_gemm_v6_5(const at::Tensor& a, const at::Tensor& b, at::Tensor& c) {
         a, b, c, "bf16_gemm_v6_5");
 }
 
-void bf16_gemm_v6_7(const at::Tensor& a, const at::Tensor& b, at::Tensor& c) {
-    launch_bf16_gemm_tma<V6_7_BLOCK_M, V6_7_BLOCK_N, V6_7_BLOCK_K, V6_7_THREADS,
-                         bf16_gemm_kernel_v6_7<8, 4>, V6_7_DYNAMIC_SHARED_BYTES,
-                         make_tensor_map_swizzle_128B, 8, 4, false, V6_7_BLOCK_N, 1, 16>(
-        a, b, c, "bf16_gemm_v6_7");
+void bf16_gemm_v6_8(const at::Tensor& a, const at::Tensor& b, at::Tensor& c) {
+    launch_bf16_gemm_tma<V6_8_BLOCK_M, V6_8_BLOCK_N, V6_8_BLOCK_K, V6_8_THREADS,
+                         bf16_gemm_kernel_v6_8, V6_8_DYNAMIC_SHARED_BYTES,
+                         make_tensor_map_swizzle_128B, 1, 1, false, V6_8_BLOCK_N, V6_8_N_STRIPE, 16>(
+        a, b, c, "bf16_gemm_v6_8");
 }
 
 void bf16_gemm_v7(const at::Tensor& a, const at::Tensor& b, at::Tensor& c) {
@@ -3267,8 +3263,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("bf16_gemm_v6_5", &bf16_gemm_v6_5,
           "Write the BF16 GEMM result into 16-byte aligned c using 128-bit global stores (forward only).",
           pybind11::arg("a"), pybind11::arg("b"), pybind11::arg("c"));
-    m.def("bf16_gemm_v6_7", &bf16_gemm_v6_7,
-          "Write the BF16 GEMM result into c using x4 B fragment loads and 128-bit global stores (forward only).",
+    m.def("bf16_gemm_v6_8", &bf16_gemm_v6_8,
+          "Write the BF16 GEMM result into c using stripes of sixteen N tiles and 128-bit global stores (forward only).",
           pybind11::arg("a"), pybind11::arg("b"), pybind11::arg("c"));
     m.def("bf16_gemm_v7", &bf16_gemm_v7,
           "Write the BF16 GEMM result into c using 8x4 tile groups and x4 B loads (forward only).",

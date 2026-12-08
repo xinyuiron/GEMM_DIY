@@ -92,9 +92,9 @@ def bf16_gemm_v6_5(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor) -> None:
     _load_extension().bf16_gemm_v6_5(a, b, c)
 
 
-def bf16_gemm_v6_7(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor) -> None:
-    """Write a @ b into 16-byte aligned c using x4 B fragment loads and 128-bit global stores."""
-    _load_extension().bf16_gemm_v6_7(a, b, c)
+def bf16_gemm_v6_8(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor) -> None:
+    """Write a @ b into 16-byte aligned c using stripes of sixteen N tiles."""
+    _load_extension().bf16_gemm_v6_8(a, b, c)
 
 
 def bf16_gemm_v7(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor) -> None:
@@ -134,7 +134,7 @@ _swizzled_launchers = (
     bf16_gemm_v6_8x4,
     bf16_gemm_v6_4x16,
     bf16_gemm_v6_5,
-    bf16_gemm_v6_7,
+    bf16_gemm_v6_8,
     bf16_gemm_v7,
     bf16_gemm_v8,
 )
