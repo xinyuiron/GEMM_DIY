@@ -112,6 +112,11 @@ def bf16_gemm_v10(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor) -> None:
     _load_extension().bf16_gemm_v10(a, b, c)
 
 
+def bf16_gemm_v10_5(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor) -> None:
+    """Write a @ b into 16-byte aligned c using N stripes and 128-bit global stores."""
+    _load_extension().bf16_gemm_v10_5(a, b, c)
+
+
 bf16_gemm = bf16_gemm_cublas
 
 
@@ -142,6 +147,7 @@ _launchers: dict[str, Launch] = {
     **{launch.__name__: launch for launch in _swizzled_launchers},
     "bf16_gemm_v9": bf16_gemm_v9,
     "bf16_gemm_v10": bf16_gemm_v10,
+    "bf16_gemm_v10_5": bf16_gemm_v10_5,
 }
 
 _optional_kernel_names = frozenset(f"bf16_gemm_v{version}" for version in range(5))
@@ -163,8 +169,8 @@ def _select_launchers(kernels: Sequence[str] | None) -> dict[str, Launch]:
     selected: dict[str, Launch] = {}
     for name in kernels:
         full_name = name if name in _launchers or name.startswith("bf16_gemm_") else f"bf16_gemm_{name}"
-        if full_name == "bf16_gemm_v6.5" and full_name not in _launchers:
-            full_name = "bf16_gemm_v6_5"
+        if full_name.startswith("bf16_gemm_v") and full_name not in _launchers:
+            full_name = full_name.replace(".", "_")
         if full_name in _launchers:
             selected[full_name] = _launchers[full_name]
             continue
@@ -224,7 +230,7 @@ def benchmark(
                 tile_k = 64
             elif any(launch is kernel for kernel in _swizzled_launchers):
                 tile_n, tile_k = 64, 64
-            elif launch is bf16_gemm_v9 or launch is bf16_gemm_v10:
+            elif launch is bf16_gemm_v9 or launch is bf16_gemm_v10 or launch is bf16_gemm_v10_5:
                 tile_m, tile_k = 64, 64
             else:
                 tile_k = None
