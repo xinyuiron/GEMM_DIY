@@ -170,7 +170,7 @@ Python 入口为 `bf16_gemm_v3(a, b, c)`，结果写入调用方预分配的 `c`
 
 [`bf16_gemm_kernel_v4`](mma_bf16_gemm.cu#L792) 把 block tile 改为 `128 × 64 × 64`，每个 block 用 128 个线程，4 个 warp 各计算一个 `64 × 32` 的输出区域。A、B 继续用 TMA 双缓冲，两套 tile 共占 48 KiB 动态 shared memory。
 
-TMA 加载 A、B 时使用 **128B swizzle**。从 shared memory 到寄存器时，`ldmatrix` 用 tile 内的行号转换列下标 `col ^ ((row & 7) * 8)`，使原本落在同组 bank 的行段分散。Python 入口为 `bf16_gemm_v4(a, b, c)`。V4 到 V8 的完整 tile 要求均为 `M` 是 128 的倍数、`N` 和 `K` 是 64 的倍数。 [TMA 和 swizzle 笔记](../tma_tutorial.md)
+TMA 加载 A、B 时使用 **128B swizzle**。从 shared memory 到寄存器时，`ldmatrix` 用 tile 内的行号转换列下标 `col ^ ((row & 7) * 8)`，使原本落在同组 bank 的行段分散。Python 入口为 `bf16_gemm_v4(a, b, c)`。V4 到 V7 的完整 tile 要求均为 `M` 是 128 的倍数、`N` 和 `K` 是 64 的倍数。 [TMA 和 swizzle 笔记](../tma_tutorial.md)
 
 ## Kernel V5
 
@@ -188,13 +188,9 @@ TMA 加载 A、B 时使用 **128B swizzle**。从 shared memory 到寄存器时�
 
 ## Kernel V7
 
-[`bf16_gemm_kernel_v7`](mma_bf16_gemm.cu#L1346) 在 V6 `8×4` 的基础上，合并 **B 从 shared memory 到寄存器**的两次相邻加载。每个 warp 的每个 `k16` 子步，把四条 `ldmatrix.x2.trans` 换成两条 `ldmatrix.x4.trans`。每条加载相邻两个 `16×8` 的 B fragment，lane 0–15 和 16–31 分别提供两块的行地址。四个输出寄存器按两两一组交给原有 MMA。Python 入口为 `bf16_gemm_v7(a, b, c)`。
-
-## Kernel V8
-
-[`bf16_gemm_kernel_v8`](mma_bf16_gemm.cu#L1535) 沿用 V7 的主循环，改变 **C 从寄存器到全局内存**的写回路径。
+[`bf16_gemm_kernel_v7`](mma_bf16_gemm.cu#L1348) 沿用 V6 `8×4` 的 TMA 双缓冲、`ldmatrix` 和 MMA 主循环，使用 128-bit 向量化写回 C。
 
 1. K 循环结束后，复用已读完的 `a_smem[0]` 存放 16 KiB 的 C tile。每个 warp 将 FP32 累加值转成 BF16，再用一条 `stmatrix.m8n8.x4` 将相邻两个 `16×8` fragment 写入采用 128B swizzle 的 shared memory。
-2. 所有线程执行 `fence_proxy_async` 和 `__syncthreads()`。线程 0 用 `c_map` 发起一次二维 TMA store，把整个 `128×64` tile 写回，并通过 `commit_group` 和 `wait_group 0` 等待完成。TMA 在写回时撤销 swizzle，使全局 C 保持行主序。
+2. 所有线程执行 `__syncthreads()`。每个线程用 `ld.shared.v4.b32` 从 shared memory 读取 8 个连续的 BF16 元素，再用 `st.global.v4.b32` 写入行主序的 C。后者编译为 `STG.E.128`，每线程每次写 16 字节。
 
-Python 入口为 `bf16_gemm_v8(a, b, c)`，C 的起始地址需要 16B 对齐。V4–V8 的入口都写入调用方预分配的 `c`，并已注册到默认 [benchmark](../README.md#benchmark)。
+Python 入口为 `bf16_gemm_v7(a, b, c)`，调用方预分配的 C 需要 16 字节对齐。默认 [benchmark](../README.md#benchmark) 包含 V7。

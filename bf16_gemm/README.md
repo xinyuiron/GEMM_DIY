@@ -49,12 +49,15 @@ Call `bf16_gemm_v0(a, b, c)` to use the handwritten MMA kernel. It uses full
 16. The input addresses must be 16-byte aligned and `c` 4-byte aligned.
 
 With the dependencies installed, run the benchmark directly from `bf16_gemm/`.
-It checks and times cuBLAS, `torch.matmul`, and V0–V3 for compatible shapes
-and devices. By default it runs square GEMMs at sizes 512, 1024, 2048, 4096,
-8192, and 16384. Pass one or more `--shape` options to choose the shapes.
+The default selection is cuBLAS, `torch.matmul`, V5, V6 `8×4`, and V7 onward.
+`--kernel v6` selects the `8×4` variant. Use `v6_4x4`, `v6_8x4`, and
+`v6_4x16` to select the three V6 variants explicitly. The default square
+GEMM sizes are 512, 1024, 2048, 4096, 8192, and 16384. Pass one or more
+`--shape` options to choose the shapes.
 
 ```bash
 python __init__.py
+python __init__.py --kernel v6
 python __init__.py --shape 2048 2048 2048 --shape 1024 2048 4096
 python __init__.py --output results/bf16_benchmark.txt
 ```
