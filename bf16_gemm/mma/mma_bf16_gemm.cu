@@ -93,6 +93,7 @@ constexpr int V10_BLOCK_N = 128;
 constexpr int V10_BLOCK_K = 64;
 constexpr int V10_THREADS = 128;
 constexpr int V10_B_PANEL_N = 64;
+constexpr std::size_t V10_N_STRIPE = 8;
 constexpr std::size_t V10_DYNAMIC_SHARED_BYTES =
     2 * (V10_BLOCK_M + V10_BLOCK_N) * V10_BLOCK_K * sizeof(__nv_bfloat16);
 
@@ -1991,7 +1992,6 @@ __global__ void __launch_bounds__(V9_THREADS)
 #endif
 }
 
-template<std::size_t GroupM, std::size_t GroupN>
 __global__ void __launch_bounds__(V10_THREADS)
     bf16_gemm_kernel_v10(const __grid_constant__ CUtensorMap a_map,
                         const __grid_constant__ CUtensorMap b_map,
@@ -2008,13 +2008,9 @@ __global__ void __launch_bounds__(V10_THREADS)
 
     const auto tiles_m = M / BM;
     const auto tiles_n = N / BN;
-    const auto groups_n = (tiles_n + GroupN - 1) / GroupN;
-    const auto group_m = blockIdx.y / groups_n;
-    const auto group_n = blockIdx.y % groups_n;
-
-    // Consecutive blocks within a group visit M tiles first and share the same B tile.
-    const auto bm = group_m * GroupM + blockIdx.x % GroupM;
-    const auto bn = group_n * GroupN + blockIdx.x / GroupM;
+    // Each grid row spans all M tiles across one stripe of N tiles.
+    const auto bm = blockIdx.x / V10_N_STRIPE;
+    const auto bn = blockIdx.y * V10_N_STRIPE + blockIdx.x % V10_N_STRIPE;
     if (bm >= tiles_m || bn >= tiles_n) {
         return;
     }
@@ -2137,18 +2133,19 @@ __global__ void __launch_bounds__(V10_THREADS)
             }
 
             #pragma unroll
-            for (int j = 0; j < MMA_TILES_N; ++j)
+            for (int j = 0; j < MMA_TILES_N; j += 2)
             {
                 const auto b_smem_lane_k = bk_tile_idx * 16 + lane_id % 16;
-                const auto b_smem_lane_n_logic = j * 8;
+                const auto b_smem_lane_n_logic = (j + lane_id / 16) * 8;
                 const auto b_smem_lane_n_physical = b_smem_lane_n_logic ^ ((b_smem_lane_k & 7) * 8);
 
                 const auto b_smem_lane_ptr = static_cast<std::uint32_t>(
                     __cvta_generic_to_shared(&b_smem[curr_stage][warp_n][b_smem_lane_k][b_smem_lane_n_physical]));
 
                 asm volatile(
-                    "ldmatrix.sync.aligned.x2.trans.m8n8.shared.b16 {%0, %1}, [%2];\n"
-                    : "=r"(b_reg[j][0]), "=r"(b_reg[j][1])
+                    "ldmatrix.sync.aligned.x4.trans.m8n8.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+                    : "=r"(b_reg[j][0]), "=r"(b_reg[j][1]),
+                      "=r"(b_reg[j + 1][0]), "=r"(b_reg[j + 1][1])
                     : "r"(b_smem_lane_ptr)
                     : "memory"
                 );
@@ -2286,7 +2283,7 @@ namespace {
 template<int BM, int BN, int BK, int Threads, auto Kernel,
          std::size_t DynamicSharedBytes = 0, auto MakeTensorMap = make_tensor_map,
          std::size_t GroupM = 1, std::size_t GroupN = 1, bool TmaStore = false,
-         int BTileCols = BN>
+         int BTileCols = BN, std::size_t NStripe = 1>
 void launch_bf16_gemm_tma(const at::Tensor& a, const at::Tensor& b, at::Tensor& c,
                          const char* name) {
     check_gemm_tensors(a, b, c);
@@ -2311,7 +2308,10 @@ void launch_bf16_gemm_tma(const at::Tensor& a, const at::Tensor& b, at::Tensor& 
 
     auto grid_x = M / BM;
     auto grid_y = N / BN;
-    if constexpr (GroupM != 1 || GroupN != 1) {
+    if constexpr (NStripe > 1) {
+        grid_x *= NStripe;
+        grid_y = (grid_y + NStripe - 1) / NStripe;
+    } else if constexpr (GroupM != 1 || GroupN != 1) {
         const auto groups_m = (grid_x + GroupM - 1) / GroupM;
         const auto groups_n = (grid_y + GroupN - 1) / GroupN;
         grid_x = GroupM * GroupN;
@@ -2418,8 +2418,8 @@ void bf16_gemm_v9(const at::Tensor& a, const at::Tensor& b, at::Tensor& c) {
 
 void bf16_gemm_v10(const at::Tensor& a, const at::Tensor& b, at::Tensor& c) {
     launch_bf16_gemm_tma<V10_BLOCK_M, V10_BLOCK_N, V10_BLOCK_K, V10_THREADS,
-                         bf16_gemm_kernel_v10<8, 4>, V10_DYNAMIC_SHARED_BYTES,
-                         make_tensor_map_swizzle_128B, 8, 4, false, V10_B_PANEL_N>(
+                         bf16_gemm_kernel_v10, V10_DYNAMIC_SHARED_BYTES,
+                         make_tensor_map_swizzle_128B, 1, 1, false, V10_B_PANEL_N, V10_N_STRIPE>(
         a, b, c, "bf16_gemm_v10");
 }
 
@@ -2464,6 +2464,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "Write the BF16 GEMM result into c using 64x128x64 tiles and x4 B loads (forward only).",
           pybind11::arg("a"), pybind11::arg("b"), pybind11::arg("c"));
     m.def("bf16_gemm_v10", &bf16_gemm_v10,
-          "Write the BF16 GEMM result into c using 64x128x64 tiles and double-buffered TMA loads (forward only).",
+          "Write the BF16 GEMM result into c using x4 B loads and stripes of eight N tiles (forward only).",
           pybind11::arg("a"), pybind11::arg("b"), pybind11::arg("c"));
 }

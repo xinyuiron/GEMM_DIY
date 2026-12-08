@@ -103,7 +103,7 @@ def bf16_gemm_v9(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor) -> None:
 
 
 def bf16_gemm_v10(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor) -> None:
-    """Write a @ b into c using 64×128×64 tiles and double-buffered TMA loads."""
+    """Write a @ b into c using 64×128×64 tiles and stripes of eight N tiles."""
     _load_extension().bf16_gemm_v10(a, b, c)
 
 
