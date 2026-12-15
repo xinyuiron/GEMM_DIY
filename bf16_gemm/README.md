@@ -49,7 +49,9 @@ Call `bf16_gemm_v0(a, b, c)` to use the handwritten MMA kernel. It uses full
 16. The input addresses must be 16-byte aligned and `c` 4-byte aligned.
 
 With the dependencies installed, run the benchmark directly from `bf16_gemm/`.
-The default selection is cuBLAS, `torch.matmul`, V5, V6 `8×4`, and V7 onward.
+The default selection is cuBLAS, `torch.matmul`, V5, V6 `8×4`, and V7's
+128-bit store variant. Use `--kernel v7` for the 128-bit store
+variant or `--kernel v7_tma_gcmem` for the TMA store variant.
 `--kernel v6` selects the `8×4` variant. Use `v6_4x4`, `v6_8x4`, and
 `v6_4x16` to select the three V6 variants explicitly. The default square
 GEMM sizes are 512, 1024, 2048, 4096, 8192, and 16384. Pass one or more

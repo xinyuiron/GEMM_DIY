@@ -15,7 +15,7 @@
 
 ## V7 重排 C 并向量化写回
 
-`16384³` 的 SASS 报告中，V6 `8×4` 执行约 419 万条 `STG`，cuBLAS 约 197 万条。V7 沿用 V6 `8×4` 的主循环。最后一个 K tile 读完后，用 `stmatrix` 把 BF16 输出 fragment 重排到复用的 A stage。同步后，各 lane 按连续地址执行 128-bit global store，每次写 8 个 BF16。C 的起始地址需要 16 字节对齐。V7 原名 V6.5，已有 NCU 报告沿用采集时的文件名。 [当前 C 写回](mma_bf16_gemm.cu#L1516) · [原 V6.5 的 16384³ 报告](../ncu_reports/v6_5_16384_stalls.ncu-rep)
+`16384³` 的 SASS 报告中，V6 `8×4` 执行约 419 万条 `STG`，cuBLAS 约 197 万条。V7 沿用 V6 `8×4` 的主循环，并用 `stmatrix` 把 BF16 输出 fragment 重排到复用的 A stage。`v7_stg128_gcmem` 让各 lane 执行 128-bit global store，每次写 8 个 BF16。`v7_tma_gcmem` 用一次 TMA store 写出整个 C tile。两版都要求 C 的起始地址按 16 字节对齐。128-bit store 版原名 V6.5，已有 NCU 报告沿用采集时的文件名。 [128-bit 写回](mma_bf16_gemm.cu#L1355) · [TMA 写回](mma_bf16_gemm.cu#L1822) · [原 V6.5 的 16384³ 报告](../ncu_reports/v6_5_16384_stalls.ncu-rep)
 
 ## 其他候选实验
 

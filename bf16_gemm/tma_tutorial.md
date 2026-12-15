@@ -1,6 +1,6 @@
 # BF16 GEMM 中的 TMA
 
-TMA（Tensor Memory Accelerator）根据 tensor map 异步搬运多维 tile。[V7 kernel](mma/mma_bf16_gemm.cu#L1348) 使用 TMA 搬入 A、B，每个 block 负责一个 `128×64` 的 C tile，K 维每轮推进 64 个元素。V7 用 128-bit global store 写回 C。下面的示例展示如何把同一形状的 C tile 改用 TMA 写回。
+TMA（Tensor Memory Accelerator）根据 tensor map 异步搬运多维 tile。[V7 TMA 写回版](mma/mma_bf16_gemm.cu#L1606) 用 TMA 搬入 A、B，再把 C 从 shared memory 搬回全局内存。每个 block 负责一个 `128×64` 的 C tile，K 维每轮推进 64 个元素。
 
 ```text
 全局内存 A、B ── TMA load ──► shared memory ── ldmatrix ──► warp 寄存器
@@ -42,11 +42,11 @@ cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes
 2. `tid == 0` 发出两条 TMA load，再用 `barrier_arrive_tx(ready, 1, tile_bytes)` 登记自己到达，并登记这一轮要等的字节数。V7 每轮 A 是 16 KiB，B 是 8 KiB，共 **24 KiB**。其他线程只调用 `ready.arrive()`。`arrive` 可以在数据仍在搬运时返回。
 3. 各线程用本轮的 token 调用 `ready.wait(std::move(token))`。这轮要等**所有线程都到达、A 和 B 都搬完**。通过后各 warp 才能用 `ldmatrix` 读取当前 stage。双缓冲里还要保证所有 warp 读完旧 stage，才能把它交给下一次 TMA load 覆盖。
 
-`arrive` 记录当前线程到了这一轮的会合点。token 标识它到达的是哪一轮。真正等待结果的是 `wait`。 [V7 的加载和等待逻辑](mma/mma_bf16_gemm.cu#L1403) · [NVIDIA 的多维 TMA 加载示例](https://docs.nvidia.com/cuda/archive/13.0.0/cuda-c-programming-guide/index.html#using-tma-to-transfer-multi-dimensional-arrays)
+`arrive` 记录当前线程到了这一轮的会合点。token 标识它到达的是哪一轮。真正等待结果的是 `wait`。 [V7 的加载和等待逻辑](mma/mma_bf16_gemm.cu#L1662) · [NVIDIA 的多维 TMA 加载示例](https://docs.nvidia.com/cuda/archive/13.0.0/cuda-c-programming-guide/index.html#using-tma-to-transfer-multi-dimensional-arrays)
 
-## 3. C 的 TMA 写回示例
+## 3. C 的 TMA 写回
 
-K 主循环结束后，可以复用已读完的 16 KiB `a_smem[0]` 来存放 C tile。每个 warp 把 FP32 累加值成对转成 BF16，用 `stmatrix.sync.aligned.m8n8.x4.shared.b16` 把两个相邻的 `16×8` fragment 写入 shared memory。这一步沿用 V7 的重排，随后可以按下面的流程发出 TMA store。 [V7 的 C 重排代码](mma/mma_bf16_gemm.cu#L1516)
+K 主循环结束后，可以复用已读完的 16 KiB `a_smem[0]` 来存放 C tile。每个 warp 把 FP32 累加值成对转成 BF16，用 `stmatrix.sync.aligned.m8n8.x4.shared.b16` 把两个相邻的 `16×8` fragment 写入 shared memory。随后按下面的流程发出 TMA store。 [V7 的 C 重排代码](mma/mma_bf16_gemm.cu#L1775)
 
 1. 所有执行了 `stmatrix` 的线程先调用 `fence_proxy_async(space_shared)`，让普通 shared store 对 TMA 可见。然后整个 block 用 `__syncthreads()` 会合，确保发起线程等到其他 warp 都写完。
 2. `tid == 0` 发出二维 TMA store。shared memory 是来源，global memory 是目的地。目标操作数包含 `c_map` 的地址和 `{n0, m0}`。源 shared memory 地址放在独立的一对方括号里。

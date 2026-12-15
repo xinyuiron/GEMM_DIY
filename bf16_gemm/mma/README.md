@@ -1,3 +1,5 @@
+con da
+
 ## Kernel V0
 
 [`bf16_gemm_kernel_v0`](mma_bf16_gemm.cu) 是面向 RTX 5090（`sm_120`）的手写 BF16 GEMM 起始版本。它计算 `C = A × B`，输入和输出均为行主序 BF16，乘加过程用 FP32 累加。
@@ -12,9 +14,9 @@
 `cp.async` 为 A、B 各复制 16 字节（8 个连续的 BF16 元素）。`tid` 是
 block 内的线程编号，决定该线程在 shared memory 中写入的位置。
 
-| Tile | 每个线程的写入起点 | 行内分工 |
-| --- | --- | --- |
-| `a_smem[128][16]` | `a_smem[tid / 2][(tid % 2) * 8]` | 2 个线程搬完一行 |
+| Tile                | 每个线程的写入起点                   | 行内分工          |
+| ------------------- | ------------------------------------ | ----------------- |
+| `a_smem[128][16]` | `a_smem[tid / 2][(tid % 2) * 8]`   | 2 个线程搬完一行  |
 | `b_smem[16][128]` | `b_smem[tid / 16][(tid % 16) * 8]` | 16 个线程搬完一行 |
 
 全局内存的源地址由当前 block 的 `M/N` 偏移和本轮的 K 偏移决定。A、B
@@ -26,10 +28,10 @@ block 内的线程编号，决定该线程在 shared memory 中写入的位置�
 每个 warp 从已就绪的 shared tile 中取出自己需要的 MMA fragment。
 这一步使用 warp 内的 `lane_id` 来分配行地址和寄存器数据。
 
-| 输入片段 | 装载指令 | 每个 lane 的结果 |
-| --- | --- | --- |
-| A 的 `16 × 16` 子块 | `ldmatrix.x4` | 4 个 32 位寄存器，每个打包 2 个 BF16 |
-| B 的 `16 × 8` 子块 | `ldmatrix.x2.trans` | 2 个 32 位寄存器，每个打包 2 个 BF16 |
+| 输入片段               | 装载指令              | 每个 lane 的结果                     |
+| ---------------------- | --------------------- | ------------------------------------ |
+| A 的 `16 × 16` 子块 | `ldmatrix.x4`       | 4 个 32 位寄存器，每个打包 2 个 BF16 |
+| B 的 `16 × 8` 子块  | `ldmatrix.x2.trans` | 2 个 32 位寄存器，每个打包 2 个 BF16 |
 
 #### 怎样读下面的图
 
@@ -75,11 +77,11 @@ Row 7         T28    T29    T30    T31
 令 `g = L / 4`、`p = 2 * (L % 4)`。把子块的行列偏移加进去，就得到
 lane `L` 的四个寄存器。每一对都按低位到高位列出。
 
-| 寄存器槽位 | 两个 BF16 元素 |
-| --- | --- |
-| `a_reg[i][0]` | `A[g, p]`、`A[g, p+1]` |
-| `a_reg[i][1]` | `A[g+8, p]`、`A[g+8, p+1]` |
-| `a_reg[i][2]` | `A[g, p+8]`、`A[g, p+9]` |
+| 寄存器槽位      | 两个 BF16 元素                   |
+| --------------- | -------------------------------- |
+| `a_reg[i][0]` | `A[g, p]`、`A[g, p+1]`       |
+| `a_reg[i][1]` | `A[g+8, p]`、`A[g+8, p+1]`   |
+| `a_reg[i][2]` | `A[g, p+8]`、`A[g, p+9]`     |
 | `a_reg[i][3]` | `A[g+8, p+8]`、`A[g+8, p+9]` |
 
 例如 lane 5 提供左上子块第 5 行的地址，最后收到的却是 A 第 1、9 行上
@@ -119,9 +121,9 @@ Rows K 6,7     T3   T7   T11  T15  T19  T23  T27  T31
 
 沿用 `g = L / 4`、`p = 2 * (L % 4)`，两个寄存器的低位、高位分别为：
 
-| 寄存器槽位 | 两个 BF16 元素 |
-| --- | --- |
-| `b_reg[j][0]` | `B[p, g]`、`B[p+1, g]` |
+| 寄存器槽位      | 两个 BF16 元素               |
+| --------------- | ---------------------------- |
+| `b_reg[j][0]` | `B[p, g]`、`B[p+1, g]`   |
 | `b_reg[j][1]` | `B[p+8, g]`、`B[p+9, g]` |
 
 例如 lane 5 收到 `B[2,1]`、`B[3,1]` 和 `B[10,1]`、`B[11,1]`。整个
@@ -180,17 +182,17 @@ TMA 加载 A、B 时使用 **128B swizzle**。从 shared memory 到寄存器时�
 
 [`bf16_gemm_kernel_v6`](mma_bf16_gemm.cu#L1157) 沿用 V5 的二维 grid，把分组大小改成模板参数。在同一套 TMA、`ldmatrix` 和 MMA 计算下，可以比较三种分组对 A、B 的复用。后续版本采用 **`8×4`** 作为大矩阵基线。
 
-| 分组（M × N） | Python 入口 | 组内复用 |
-| --- | --- | --- |
-| `4×4` | `bf16_gemm_v6_4x4(a, b, c)` | 每段 A、B 各供 4 个 block 使用 |
-| `8×4` | `bf16_gemm_v6_8x4(a, b, c)` | 每段 A 供 4 个 block 使用，B 供 8 个 |
-| `4×16` | `bf16_gemm_v6_4x16(a, b, c)` | 每段 A 供 16 个 block 使用，B 供 4 个 |
+| 分组（M × N） | Python 入口                    | 组内复用                              |
+| -------------- | ------------------------------ | ------------------------------------- |
+| `4×4`       | `bf16_gemm_v6_4x4(a, b, c)`  | 每段 A、B 各供 4 个 block 使用        |
+| `8×4`       | `bf16_gemm_v6_8x4(a, b, c)`  | 每段 A 供 4 个 block 使用，B 供 8 个  |
+| `4×16`      | `bf16_gemm_v6_4x16(a, b, c)` | 每段 A 供 16 个 block 使用，B 供 4 个 |
 
 ## Kernel V7
 
-[`bf16_gemm_kernel_v7`](mma_bf16_gemm.cu#L1348) 沿用 V6 `8×4` 的 TMA 双缓冲、`ldmatrix` 和 MMA 主循环，使用 128-bit 向量化写回 C。
+V7 的两个版本都沿用 V6 `8×4` 的 TMA 双缓冲、`ldmatrix` 和 MMA 主循环。K 循环结束后，复用已读完的 `a_smem[0]` 存放 16 KiB 的 C tile。每个 warp 将 FP32 累加值转成 BF16，再用 `stmatrix.m8n8.x4` 将相邻两个 `16×8` fragment 写入采用 128B swizzle 的 shared memory。
 
-1. K 循环结束后，复用已读完的 `a_smem[0]` 存放 16 KiB 的 C tile。每个 warp 将 FP32 累加值转成 BF16，再用一条 `stmatrix.m8n8.x4` 将相邻两个 `16×8` fragment 写入采用 128B swizzle 的 shared memory。
-2. 所有线程执行 `__syncthreads()`。每个线程用 `ld.shared.v4.b32` 从 shared memory 读取 8 个连续的 BF16 元素，再用 `st.global.v4.b32` 写入行主序的 C。后者编译为 `STG.E.128`，每线程每次写 16 字节。
+- [`v7_stg128_gcmem`](mma_bf16_gemm.cu#L1355) 在 block 同步后，让每个线程用 `ld.shared.v4.b32` 读出 8 个连续 BF16，再用 `st.global.v4.b32` 写入行主序的 C。后者编译为 `STG.E.128`，每线程每次写 16 字节。
+- [`v7_tma_gcmem`](mma_bf16_gemm.cu#L1606) 为 C 创建 128B swizzle 的 tensor map。各线程执行 proxy fence 和 block 同步后，线程 0 使用 TMA 写回整块 C，再用 `commit_group` 和 `wait_group 0` 等待完成。 [TMA 写回步骤](../tma_tutorial.md#3-c-的-tma-写回)
 
-Python 入口为 `bf16_gemm_v7(a, b, c)`，调用方预分配的 C 需要 16 字节对齐。默认 [benchmark](../README.md#benchmark) 包含 V7。
+Python 入口为 `bf16_gemm_v7_stg128_gcmem(a, b, c)` 和 `bf16_gemm_v7_tma_gcmem(a, b, c)`。调用方预分配的 C 需要 16 字节对齐。`--kernel v7` 选择 128-bit store 版，`--kernel v7_tma_gcmem` 可单独测试 TMA 写回版。
