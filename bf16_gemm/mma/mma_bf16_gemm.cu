@@ -88,6 +88,15 @@ constexpr int V8_STG128_GCMEM_THREADS = V8_STG128_GCMEM_CONSUMER_THREADS + WARP_
 constexpr std::size_t V8_STG128_GCMEM_DYNAMIC_SHARED_BYTES =
     2 * (V8_STG128_GCMEM_BLOCK_M + V8_STG128_GCMEM_BLOCK_N) * V8_STG128_GCMEM_BLOCK_K * sizeof(__nv_bfloat16);
 
+constexpr int V9_STG128_GCMEM_BLOCK_M = 128;
+constexpr int V9_STG128_GCMEM_BLOCK_N = 64;
+constexpr int V9_STG128_GCMEM_BLOCK_K = 64;
+constexpr int V9_STG128_GCMEM_CONSUMER_THREADS = 128;
+constexpr int V9_STG128_GCMEM_THREADS = V9_STG128_GCMEM_CONSUMER_THREADS + WARP_SIZE;
+constexpr int V9_STG128_GCMEM_STAGES = 4;
+constexpr std::size_t V9_STG128_GCMEM_DYNAMIC_SHARED_BYTES =
+    V9_STG128_GCMEM_STAGES * (V9_STG128_GCMEM_BLOCK_M + V9_STG128_GCMEM_BLOCK_N) * V9_STG128_GCMEM_BLOCK_K * sizeof(__nv_bfloat16);
+
 CUtensorMap make_tensor_map(const at::BFloat16* data, cuuint64_t cols, cuuint64_t rows, 
                             cuuint32_t tile_cols, cuuint32_t tile_rows)
 {
@@ -2109,6 +2118,277 @@ __global__ void __launch_bounds__(V8_STG128_GCMEM_THREADS)
 #endif
 }
 
+template<std::size_t GroupM, std::size_t GroupN>
+__global__ void __launch_bounds__(V9_STG128_GCMEM_THREADS)
+    bf16_gemm_kernel_v9_stg128_gcmem(const __grid_constant__ CUtensorMap a_map,
+                        const __grid_constant__ CUtensorMap b_map,
+                        at::BFloat16* C, std::size_t M, std::size_t N, std::size_t K)
+{
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900
+    constexpr int BM = V9_STG128_GCMEM_BLOCK_M;
+    constexpr int BN = V9_STG128_GCMEM_BLOCK_N;
+    constexpr int BK = V9_STG128_GCMEM_BLOCK_K;
+    constexpr int STAGES = V9_STG128_GCMEM_STAGES;
+
+    const auto tiles_m = M / BM;
+    const auto tiles_n = N / BN;
+    const auto groups_n = (tiles_n + GroupN - 1) / GroupN;
+    const auto group_m = blockIdx.y / groups_n;
+    const auto group_n = blockIdx.y % groups_n;
+
+    // Consecutive blocks within a group visit M tiles first and share the same B tile.
+    const auto bm = group_m * GroupM + blockIdx.x % GroupM;
+    const auto bn = group_n * GroupN + blockIdx.x / GroupM;
+    if (bm >= tiles_m || bn >= tiles_n) {
+        return;
+    }
+
+    namespace ptx = cuda::ptx;
+
+    const int tid = threadIdx.y * blockDim.x + threadIdx.x;
+    const int warp_id = tid / WARP_SIZE;
+    const int lane_id = tid % WARP_SIZE;
+    const int warp_m = warp_id / 2;
+    const int warp_n = warp_id % 2;
+    const std::size_t NUM_K_TILES = K / BK;
+    const int NUM_BK_TILES = BK / 16;
+    if (NUM_K_TILES == 0) {
+        return;
+    }
+
+    using ATile = __nv_bfloat16[BM][BK];
+    using BTile = __nv_bfloat16[BK][BN];
+    extern __shared__ __align__(1024) unsigned char swizzled_smem[];
+    auto* a_smem = reinterpret_cast<ATile*>(swizzled_smem);
+    auto* b_smem = reinterpret_cast<BTile*>(swizzled_smem + STAGES * sizeof(ATile));
+
+    constexpr std::uint32_t tile_bytes = sizeof(a_smem[0]) + sizeof(b_smem[0]);
+    const auto a_global_m_start = bm * BM;
+    const auto b_global_n_start = bn * BN;
+
+    constexpr int CONSUMER_THREADS = V9_STG128_GCMEM_CONSUMER_THREADS;
+    const bool is_consumer = tid < CONSUMER_THREADS;
+
+    // One pair of barriers per shared-memory slot.
+    __shared__ std::uint64_t full[STAGES];
+    __shared__ std::uint64_t empty[STAGES];
+    if (tid == 0)
+    {
+        for (int stage = 0; stage < STAGES; ++stage)
+        {
+            ptx::mbarrier_init(&full[stage], 1);
+            ptx::mbarrier_init(&empty[stage], CONSUMER_THREADS);
+        }
+        ptx::fence_proxy_async(ptx::space_shared);
+    }
+    __syncthreads();
+
+    // Warp 4 is the producer. Only its first lane issues TMA loads.
+    if (tid == CONSUMER_THREADS)
+    {
+        const auto m0 = static_cast<std::int32_t>(a_global_m_start);
+        const auto n0 = static_cast<std::int32_t>(b_global_n_start);
+        for (std::size_t k_tile_idx = 0; k_tile_idx < NUM_K_TILES; ++k_tile_idx)
+        {
+            const int stage = k_tile_idx % STAGES;
+            // All slots start empty. Wait for consumers before reusing a slot.
+            if (k_tile_idx >= STAGES)
+            {
+                const std::uint32_t previous_phase = ((k_tile_idx / STAGES) - 1) & 1;
+                while (!ptx::mbarrier_try_wait_parity(
+                    ptx::sem_acquire, ptx::scope_cta, &empty[stage], previous_phase)) {}
+            }
+
+            ptx::mbarrier_arrive_expect_tx(
+                ptx::sem_release, ptx::scope_cta, ptx::space_shared, &full[stage], tile_bytes);
+            const auto a_dst = static_cast<std::uint32_t>(__cvta_generic_to_shared(&a_smem[stage]));
+            const auto b_dst = static_cast<std::uint32_t>(__cvta_generic_to_shared(&b_smem[stage]));
+            const auto barrier_addr = static_cast<std::uint32_t>(__cvta_generic_to_shared(&full[stage]));
+            const auto k0 = static_cast<std::int32_t>(k_tile_idx * BK);
+
+            asm volatile(
+                "cp.async.bulk.tensor.2d.shared::cta.global.tile."
+                "mbarrier::complete_tx::bytes [%0], [%1, {%2, %3}], [%4];"
+                :
+                : "r"(a_dst), "l"(&a_map), "r"(k0), "r"(m0), "r"(barrier_addr)
+                : "memory"
+            );
+
+            asm volatile(
+                "cp.async.bulk.tensor.2d.shared::cta.global.tile."
+                "mbarrier::complete_tx::bytes [%0], [%1, {%2, %3}], [%4];"
+                :
+                : "r"(b_dst), "l"(&b_map), "r"(n0), "r"(k0), "r"(barrier_addr)
+                : "memory"
+            );
+
+        }
+    }
+
+    float c_reg[4][4][4] = {};
+    // Warps 0-3 consume full slots and release them after the tile's MMA.
+    if (is_consumer)
+    {
+        std::uint32_t a_reg[4][4];
+        std::uint32_t b_reg[4][2];
+        for (std::size_t k_tile_idx = 0; k_tile_idx < NUM_K_TILES; ++k_tile_idx)
+        {
+            const int curr_stage = k_tile_idx % STAGES;
+            const std::uint32_t phase = (k_tile_idx / STAGES) & 1;
+            while (!ptx::mbarrier_try_wait_parity(
+                ptx::sem_acquire, ptx::scope_cta, &full[curr_stage], phase)) {}
+
+            #pragma unroll
+            for (int bk_tile_idx = 0; bk_tile_idx < NUM_BK_TILES; ++bk_tile_idx)
+            {
+                #pragma unroll
+                for (int i = 0; i < 4; ++i)
+                {
+                    const auto a_smem_lane_m = warp_m * 64 + i * 16 + lane_id % 16;
+                    const auto a_smem_lane_k_logic = bk_tile_idx * 16 + (lane_id / 16) * 8;
+                    // XOR the 16-byte chunk index with the tile-local row modulo 8.
+                    const auto a_smem_lane_k_physical = a_smem_lane_k_logic ^ ((a_smem_lane_m & 7) * 8);
+
+                    const auto a_smem_lane_ptr = static_cast<std::uint32_t>(
+                        __cvta_generic_to_shared(&a_smem[curr_stage][a_smem_lane_m][a_smem_lane_k_physical]));
+
+                    asm volatile(
+                        "ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+                        : "=r"(a_reg[i][0]), "=r"(a_reg[i][1]), "=r"(a_reg[i][2]), "=r"(a_reg[i][3])
+                        : "r"(a_smem_lane_ptr)
+                        : "memory"
+                    );
+                }
+
+                #pragma unroll
+                for (int j = 0; j < 4; ++j)
+                {
+                    const auto b_smem_lane_k = bk_tile_idx * 16 + lane_id % 16;
+                    const auto b_smem_lane_n_logic = warp_n * 32 + j * 8;
+                    const auto b_smem_lane_n_physical = b_smem_lane_n_logic ^ ((b_smem_lane_k & 7) * 8);
+
+                    const auto b_smem_lane_ptr = static_cast<std::uint32_t>(
+                        __cvta_generic_to_shared(&b_smem[curr_stage][b_smem_lane_k][b_smem_lane_n_physical]));
+
+                    asm volatile(
+                        "ldmatrix.sync.aligned.x2.trans.m8n8.shared.b16 {%0, %1}, [%2];\n"
+                        : "=r"(b_reg[j][0]), "=r"(b_reg[j][1])
+                        : "r"(b_smem_lane_ptr)
+                        : "memory"
+                    );
+                }
+
+                #pragma unroll
+                for (int i = 0; i < 4; ++i)
+                {
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j)
+                    {
+                        auto& acc = c_reg[i][j];
+                        asm volatile(
+                            "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                            "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+                            : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3])
+                            : "r"(a_reg[i][0]), "r"(a_reg[i][1]), "r"(a_reg[i][2]), "r"(a_reg[i][3]),
+                              "r"(b_reg[j][0]), "r"(b_reg[j][1])
+                        );
+                    }
+                }
+            }
+            ptx::mbarrier_arrive(
+                ptx::sem_release, ptx::scope_cta, ptx::space_shared, &empty[curr_stage]);
+        }
+    }
+
+    // All A/B reads have finished before the epilogue repurposes a_smem[0].
+    __syncthreads();
+    if (is_consumer)
+    {
+        #pragma unroll
+        for (int i = 0; i < 4; ++i)
+        {
+            #pragma unroll
+            for (int j = 0; j < 4; j += 2)
+            {
+                const auto& acc0 = c_reg[i][j];
+                const auto& acc1 = c_reg[i][j + 1];
+
+                const int c_smem_lane_m = warp_m * 64 + i * 16 + lane_id % 16;
+                const int c_smem_lane_n_logic = warp_n * 32 + j * 8 + (lane_id / 16) * 8;
+                const int c_smem_lane_n_physical = c_smem_lane_n_logic ^ ((c_smem_lane_m & 7) * 8);
+
+                const std::uint32_t c_smem_lane_ptr = static_cast<std::uint32_t>(
+                    __cvta_generic_to_shared(&a_smem[0][c_smem_lane_m][c_smem_lane_n_physical])
+                );
+
+                std::uint32_t packed0, packed1, packed2, packed3;
+                asm volatile(
+                    "cvt.rn.bf16x2.f32 %0, %2, %1;"
+                    : "=r"(packed0) : "f"(acc0[0]), "f"(acc0[1])
+                );
+
+                asm volatile(
+                    "cvt.rn.bf16x2.f32 %0, %2, %1;"
+                    : "=r"(packed1) : "f"(acc0[2]), "f"(acc0[3])
+                );
+
+                asm volatile(
+                    "cvt.rn.bf16x2.f32 %0, %2, %1;"
+                    : "=r"(packed2) : "f"(acc1[0]), "f"(acc1[1])
+                );
+
+                asm volatile(
+                    "cvt.rn.bf16x2.f32 %0, %2, %1;"
+                    : "=r"(packed3) : "f"(acc1[2]), "f"(acc1[3])
+                );
+
+                asm volatile(
+                    "stmatrix.sync.aligned.m8n8.x4.shared.b16 [%0], {%1, %2, %3, %4};\n"
+                    :
+                    : "r"(c_smem_lane_ptr), "r"(packed0), "r"(packed1), "r"(packed2), "r"(packed3)
+                    : "memory"
+                );
+            }
+        }
+    }
+
+    __syncthreads();
+    if (!is_consumer)
+    {
+        return;
+    }
+
+    constexpr int STORE_ELEMENTS = 16 / sizeof(__nv_bfloat16);
+    constexpr int CHUNKS_PER_ROW = BN / STORE_ELEMENTS;
+    const int c_smem_n = (tid % CHUNKS_PER_ROW) * STORE_ELEMENTS;
+
+    // Each lane owns one 16-byte segment of an output row.
+    #pragma unroll
+    for (int c_smem_m = tid / CHUNKS_PER_ROW; c_smem_m < BM;
+         c_smem_m += CONSUMER_THREADS / CHUNKS_PER_ROW)
+    {
+        const int c_smem_n_physical = c_smem_n ^ ((c_smem_m & 7) * 8);
+        const auto c_smem_ptr = static_cast<std::uint32_t>(
+            __cvta_generic_to_shared(&a_smem[0][c_smem_m][c_smem_n_physical]));
+        auto* c_global_ptr = &C[(a_global_m_start + c_smem_m) * N + b_global_n_start + c_smem_n];
+        std::uint32_t packed0, packed1, packed2, packed3;
+
+        asm volatile(
+            "ld.shared.v4.b32 {%0, %1, %2, %3}, [%4];\n"
+            : "=r"(packed0), "=r"(packed1), "=r"(packed2), "=r"(packed3)
+            : "r"(c_smem_ptr)
+            : "memory"
+        );
+        asm volatile(
+            "st.global.v4.b32 [%0], {%1, %2, %3, %4};\n"
+            :
+            : "l"(c_global_ptr), "r"(packed0), "r"(packed1), "r"(packed2), "r"(packed3)
+            : "memory"
+        );
+    }
+#endif
+}
+
 void check_gemm_tensors(const at::Tensor& a, const at::Tensor& b, const at::Tensor& c) {
     TORCH_CHECK(a.is_cuda() && b.is_cuda() && c.is_cuda(), "a, b and c must be CUDA tensors");
     TORCH_CHECK(a.device() == b.device() && a.device() == c.device(),
@@ -2332,6 +2612,13 @@ void bf16_gemm_v8_stg128_gcmem(const at::Tensor& a, const at::Tensor& b, at::Ten
         a, b, c, "bf16_gemm_v8_stg128_gcmem");
 }
 
+void bf16_gemm_v9_stg128_gcmem(const at::Tensor& a, const at::Tensor& b, at::Tensor& c) {
+    launch_bf16_gemm_tma<V9_STG128_GCMEM_BLOCK_M, V9_STG128_GCMEM_BLOCK_N, V9_STG128_GCMEM_BLOCK_K, V9_STG128_GCMEM_THREADS,
+                         bf16_gemm_kernel_v9_stg128_gcmem<8, 4>, V9_STG128_GCMEM_DYNAMIC_SHARED_BYTES,
+                         make_tensor_map_swizzle_128B, 8, 4, 16>(
+        a, b, c, "bf16_gemm_v9_stg128_gcmem");
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("bf16_gemm_cublas", &bf16_gemm_cublas,
           "Write the cuBLAS BF16 GEMM result into c (forward only).",
@@ -2371,5 +2658,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           pybind11::arg("a"), pybind11::arg("b"), pybind11::arg("c"));
     m.def("bf16_gemm_v8_stg128_gcmem", &bf16_gemm_v8_stg128_gcmem,
           "Write the BF16 GEMM result into c using warp specialization and 128-bit global stores.",
+          pybind11::arg("a"), pybind11::arg("b"), pybind11::arg("c"));
+    m.def("bf16_gemm_v9_stg128_gcmem", &bf16_gemm_v9_stg128_gcmem,
+          "Write the BF16 GEMM result into c using a four-stage warp-specialized pipeline.",
           pybind11::arg("a"), pybind11::arg("b"), pybind11::arg("c"));
 }

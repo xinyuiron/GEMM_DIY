@@ -102,6 +102,11 @@ def bf16_gemm_v8_stg128_gcmem(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor)
     _load_extension().bf16_gemm_v8_stg128_gcmem(a, b, c)
 
 
+def bf16_gemm_v9_stg128_gcmem(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor) -> None:
+    """Write a @ b into 16-byte aligned c using four pipeline stages."""
+    _load_extension().bf16_gemm_v9_stg128_gcmem(a, b, c)
+
+
 bf16_gemm = bf16_gemm_cublas
 bf16_gemm_v7 = bf16_gemm_v7_stg128_gcmem
 
@@ -117,6 +122,7 @@ _swizzled_launchers = (
     bf16_gemm_v7_stg128_gcmem,
     bf16_gemm_v7_tma_gcmem,
     bf16_gemm_v8_stg128_gcmem,
+    bf16_gemm_v9_stg128_gcmem,
 )
 
 def _torch_matmul(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor) -> None:
